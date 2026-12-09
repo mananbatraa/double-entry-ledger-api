@@ -49,6 +49,7 @@ ignore = ["S101", "B008"]
 "tests/**" = ["S", "PT011"]
 # Raw-SQL guard tests insert several rows; the deferred trigger fires when the block commits.
 "tests/test_db_guards.py" = ["PT012"]
+"scripts/**" = ["S311"]
 "migrations/**" = ["E501"]
 
 [tool.mypy]
