@@ -1,6 +1,6 @@
 """HTTP load benchmark: keyed transfers between wallets, low vs high contention.
 
-    uv run python scripts/bench.py --api http://localhost:8000 --requests 2000 --concurrency 16
+uv run python scripts/bench.py --api http://localhost:8000 --requests 2000 --concurrency 16
 """
 
 from __future__ import annotations
