@@ -1,0 +1,121 @@
+"""``ledger`` command: serve the API, run migrations, verify integrity, purge old keys."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from ledger.config import get_settings
+from ledger.db import Database
+
+if TYPE_CHECKING:
+    from alembic.config import Config
+
+
+def _alembic_config() -> Config:
+    from alembic.config import Config
+
+    # Source checkout first, then the working directory (the container copies the
+    # migrations next to the app), overridable with LEDGER_MIGRATIONS_ROOT.
+    candidates = [Path(__file__).resolve().parents[2], Path.cwd()]
+    if env := os.environ.get("LEDGER_MIGRATIONS_ROOT"):
+        candidates.insert(0, Path(env))
+    root = next((c for c in candidates if (c / "migrations").is_dir()), candidates[-1])
+    ini = root / "alembic.ini"
+    cfg = Config(str(ini)) if ini.exists() else Config()
+    cfg.set_main_option("script_location", str(root / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", get_settings().database_url)
+    return cfg
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    from alembic import command
+
+    command.upgrade(_alembic_config(), args.revision)
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    uvicorn.run(
+        "ledger.api.app:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+        workers=args.workers,
+    )
+    return 0
+
+
+def cmd_verify(_: argparse.Namespace) -> int:
+    from ledger.services.ledger import trial_balance, verify_integrity
+
+    db = Database(get_settings())
+    try:
+        with db.session() as s:
+            report = verify_integrity(s)
+            lines = trial_balance(s)
+    finally:
+        db.dispose()
+    out = {
+        "ok": report.ok and all(line.balanced for line in lines),
+        "accounts_checked": report.accounts_checked,
+        "drifted_accounts": report.drifted_accounts,
+        "unbalanced_entries": report.unbalanced_entries,
+        "trial_balance": [
+            {"currency": x.currency, "debits": x.debit_total, "credits": x.credit_total}
+            for x in lines
+        ],
+    }
+    print(json.dumps(out, indent=2))
+    return 0 if out["ok"] else 1
+
+
+def cmd_purge(args: argparse.Namespace) -> int:
+    from ledger.idempotency import purge_expired
+
+    settings = get_settings()
+    hours = args.hours or settings.idempotency_ttl_hours
+    db = Database(settings)
+    try:
+        n = db.transact(lambda s: purge_expired(s, older_than=dt.timedelta(hours=hours)))
+    finally:
+        db.dispose()
+    print(f"purged {n} idempotency key(s) older than {hours}h")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="ledger", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("serve", help="run the HTTP API")
+    p.add_argument("--host", default="0.0.0.0")  # noqa: S104 - container default
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--workers", type=int, default=1)
+    p.set_defaults(fn=cmd_serve)
+
+    p = sub.add_parser("migrate", help="apply database migrations")
+    p.add_argument("revision", nargs="?", default="head")
+    p.set_defaults(fn=cmd_migrate)
+
+    p = sub.add_parser("verify", help="recompute balances and check every entry balances")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("purge-idempotency-keys", help="delete expired idempotency keys")
+    p.add_argument("--hours", type=int, default=None)
+    p.set_defaults(fn=cmd_purge)
+
+    args = parser.parse_args(argv)
+    code: int = args.fn(args)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
