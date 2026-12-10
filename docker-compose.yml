@@ -27,9 +27,37 @@ services:
     build: .
     environment:
       LEDGER_DATABASE_URL: postgresql+psycopg://ledger:ledger@postgres:5432/ledger
+      # Demo only: lets the stack register the plain-http receiver below.
+      LEDGER_WEBHOOK_ALLOW_HTTP: "true"
     ports: ["8000:8000"]
     depends_on:
       migrate: { condition: service_completed_successfully }
+
+  webhook-worker:
+    image: double-entry-ledger-api:local
+    build: .
+    command: ["ledger", "webhooks-worker"]
+    environment:
+      LEDGER_DATABASE_URL: postgresql+psycopg://ledger:ledger@postgres:5432/ledger
+      LEDGER_WEBHOOK_BACKOFF_BASE_SECONDS: "1"
+      LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS: "0.5"
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # Reference receiver (src/ledger/webhooks/receiver.py): verifies signatures, dedupes,
+  # and answers 503 to its first request so the smoke test exercises a retry.
+  webhook-receiver:
+    image: double-entry-ledger-api:local
+    build: .
+    command: ["python", "-m", "ledger.webhooks.receiver", "--port", "9000", "--fail-first", "1"]
+    ports: ["9000:9000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/received')"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
 
 volumes:
   pgdata:

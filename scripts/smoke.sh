@@ -2,6 +2,9 @@
 # End-to-end smoke test against a running API (default http://localhost:8000).
 set -euo pipefail
 API="${API:-http://localhost:8000}"
+RECEIVER="${RECEIVER:-http://localhost:9000}"
+# URL the *worker* uses to reach the receiver (inside the compose network by default).
+RECEIVER_HOOK_URL="${RECEIVER_HOOK_URL:-http://webhook-receiver:9000/hook}"
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 post() { curl -fsS -X POST "$API$1" -H 'content-type: application/json' "${@:3}" -d "$2"; }
 field() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
@@ -10,6 +13,9 @@ for _ in $(seq 1 60); do curl -fsS "$API/readyz" >/dev/null 2>&1 && break; sleep
 curl -fsS "$API/readyz" >/dev/null || fail "API not ready"
 
 run=$(date +%s%N)
+endpoint=$(post /v1/webhook-endpoints "{\"url\":\"$RECEIVER_HOOK_URL\",\"event_types\":[\"entry.posted\"]}")
+secret=$(echo "$endpoint" | field "['secret']")
+curl -fsS -X POST "$RECEIVER/secret" -d "$secret" >/dev/null || fail "receiver not reachable"
 cash=$(post /v1/accounts "{\"code\":\"smoke:$run:cash\",\"name\":\"Cash\",\"type\":\"asset\",\"currency\":\"USD\"}" | field "['id']")
 alice=$(post /v1/accounts "{\"code\":\"smoke:$run:alice\",\"name\":\"Alice\",\"type\":\"liability\",\"currency\":\"USD\"}" | field "['id']")
 bob=$(post /v1/accounts "{\"code\":\"smoke:$run:bob\",\"name\":\"Bob\",\"type\":\"liability\",\"currency\":\"USD\"}" | field "['id']")
@@ -34,4 +40,11 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/v1/transfers" \
 
 [ "$(curl -fsS "$API/v1/reports/trial-balance" | field "['balanced']")" = True ] || fail "trial balance"
 [ "$(curl -fsS "$API/v1/reports/integrity" | field "['ok']")" = True ] || fail "integrity"
+# The transfer's entry.posted event reaches the receiver, signed, despite its first 503.
+for _ in $(seq 1 30); do
+  got=$(curl -fsS "$RECEIVER/received" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(e['data_id']=='$first' for e in d['events']))")
+  [ "$got" = 1 ] && break
+  sleep 1
+done
+[ "$got" = 1 ] || fail "webhook for transfer $first not received: $(curl -fsS "$RECEIVER/received")"
 echo "smoke OK"
