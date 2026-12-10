@@ -16,6 +16,7 @@ curl -fsS "$API/readyz" >/dev/null || fail "API not ready"
 run=$(date +%s%N)
 endpoint=$(post /v1/webhook-endpoints "{\"url\":\"$RECEIVER_HOOK_URL\",\"event_types\":[\"entry.posted\"]}")
 secret=$(echo "$endpoint" | field "['secret']")
+endpoint_id=$(echo "$endpoint" | field "['id']")
 curl -fsS -X POST "$RECEIVER/secret" -d "$secret" >/dev/null || fail "receiver not reachable"
 cash=$(post /v1/accounts "{\"code\":\"smoke:$run:cash\",\"name\":\"Cash\",\"type\":\"asset\",\"currency\":\"USD\"}" | field "['id']")
 alice=$(post /v1/accounts "{\"code\":\"smoke:$run:alice\",\"name\":\"Alice\",\"type\":\"liability\",\"currency\":\"USD\"}" | field "['id']")
@@ -48,6 +49,9 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [ "$got" = 1 ] || fail "webhook for transfer $first not received: $(curl -fsS "$RECEIVER/received")"
+# The success after the receiver's 503 closed the failure streak (no circuit tripped).
+state=$(curl -fsS "$API/v1/webhook-endpoints/$endpoint_id" | field "['circuit']['state']")
+[ "$state" = closed ] || fail "endpoint circuit should be closed, got $state"
 # Reconciliation: a bank statement for the cash account matches the deposit; an extra
 # bank fee shows up as an exception and is listed in the CSV report.
 today=$(date -u +%F)
@@ -73,6 +77,8 @@ has '^ledger_idempotent_replays_total\{scope="POST /v1/transfers"\} [1-9]'
 has '^ledger_reconciliations_total\{status="exceptions"\} [1-9]'
 has '^ledger_state_scrape_success 1'
 has '^ledger_webhook_pending_deliveries '
+has '^ledger_webhook_open_circuits 0'
+has '^ledger_webhook_held_deliveries 0'
 curl -fsS "$WORKER_METRICS" | grep -Eq '^ledger_webhook_attempts_total\{outcome="success"\} [1-9]' \
   || fail "worker metrics: no successful attempts"
 echo "smoke OK"

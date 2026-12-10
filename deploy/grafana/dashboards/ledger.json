@@ -726,6 +726,15 @@
           },
           "expr": "max(ledger_webhook_due_deliveries)",
           "legendFormat": "due now"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(ledger_webhook_held_deliveries)",
+          "legendFormat": "held by open circuits"
         }
       ]
     },
@@ -916,9 +925,9 @@
       ]
     },
     {
-      "type": "stat",
+      "type": "timeseries",
       "id": 19,
-      "title": "Endpoints",
+      "title": "Circuit breakers",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -929,6 +938,71 @@
         "w": 8,
         "x": 16,
         "y": 36
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "none"
+            },
+            "showPoints": "never"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(ledger_webhook_open_circuits)",
+          "legendFormat": "open circuits"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (to) (increase(ledger_webhook_circuit_transitions_total[$__rate_interval]))",
+          "legendFormat": "to {{to}}"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 20,
+      "title": "Endpoints",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 44
       },
       "fieldConfig": {
         "defaults": {
@@ -968,19 +1042,19 @@
     },
     {
       "type": "row",
-      "id": 20,
+      "id": 21,
       "title": "Reconciliation",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 44
+        "y": 52
       }
     },
     {
       "type": "timeseries",
-      "id": 21,
+      "id": 22,
       "title": "Runs by status",
       "description": "",
       "datasource": {
@@ -991,7 +1065,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 45
+        "y": 53
       },
       "fieldConfig": {
         "defaults": {
@@ -1036,7 +1110,7 @@
     },
     {
       "type": "timeseries",
-      "id": 22,
+      "id": 23,
       "title": "Statement lines by outcome",
       "description": "",
       "datasource": {
@@ -1047,7 +1121,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 45
+        "y": 53
       },
       "fieldConfig": {
         "defaults": {

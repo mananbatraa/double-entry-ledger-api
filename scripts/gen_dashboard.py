@@ -201,6 +201,7 @@ def build() -> dict[str, Any]:
         [
             ("max(ledger_webhook_pending_deliveries)", "pending"),
             ("max(ledger_webhook_due_deliveries)", "due now"),
+            ("max(ledger_webhook_held_deliveries)", "held by open circuits"),
         ],
     )
     p.panel(
@@ -237,6 +238,17 @@ def build() -> dict[str, Any]:
             ),
         ],
         unit="s",
+    )
+    p.panel(
+        "Circuit breakers",
+        [
+            ("max(ledger_webhook_open_circuits)", "open circuits"),
+            (
+                "sum by (to) (increase(ledger_webhook_circuit_transitions_total"
+                "[$__rate_interval]))",
+                "to {{to}}",
+            ),
+        ],
     )
     p.panel(
         "Endpoints",

@@ -80,7 +80,8 @@ after `LEDGER_WEBHOOK_LEASE_SECONDS`, so a restart loses nothing.
 **Page.** Deliveries are more than 2 minutes overdue: workers are not keeping up.
 
 1. "Queue" and "Attempt latency" panels: slow receivers hold the batch (each attempt can
-   take up to `LEDGER_WEBHOOK_TIMEOUT_SECONDS`).
+   take up to `LEDGER_WEBHOOK_TIMEOUT_SECONDS`). Deliveries held by an open circuit are
+   not counted here (see `LedgerWebhookCircuitOpen`).
 2. Scale out: run more workers, or raise `LEDGER_WEBHOOK_BATCH_SIZE`.
 3. If one receiver is slow, lower its timeout or disable the endpoint
    (`PATCH /v1/webhook-endpoints/{id}` with `enabled: false`) and redeliver later.
@@ -92,6 +93,23 @@ delivery is backing off. Look up the failing endpoint with
 `GET /v1/webhook-endpoints/{id}/deliveries?status=pending` and the attempt log in
 `GET /v1/webhook-deliveries/{id}`; contact its owner. After
 `LEDGER_WEBHOOK_MAX_ATTEMPTS` the delivery goes dead and can be redelivered.
+
+## LedgerWebhookCircuitOpen
+
+**Ticket.** An endpoint failed `LEDGER_WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` attempts in a row
+and every probe since has failed for 15 minutes. Its due deliveries are held (they spend
+no attempts and do not count toward `LedgerWebhookBacklog`); other endpoints are not
+affected.
+
+1. Find it: `GET /v1/webhook-endpoints` shows `circuit.state` (`open` or `half_open`),
+   `consecutive_failures` and `open_until`; the attempt log of its latest delivery
+   (`GET /v1/webhook-endpoints/{id}/deliveries`) shows the error.
+2. Contact the endpoint's owner. Once the receiver is fixed, send the held deliveries now
+   with `POST /v1/webhook-endpoints/{id}/reset-circuit` instead of waiting for the next
+   probe (the cooldown doubles per failed probe, up to
+   `LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_MAX_SECONDS`).
+3. If the receiver is gone for good, disable the endpoint; its queue goes dead and can be
+   redelivered after it is enabled again.
 
 ## LedgerWebhookFailureRatioHigh
 

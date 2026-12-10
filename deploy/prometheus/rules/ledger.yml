@@ -137,6 +137,17 @@ groups:
           description: A receiver keeps failing; its deliveries are backing off toward dead.
           runbook: docs/runbook.md#ledgerwebhookreceiverfailing
 
+      - alert: LedgerWebhookCircuitOpen
+        # Held deliveries spend no attempts, so a long outage shows up here rather
+        # than as dead deliveries or worker backlog.
+        expr: max(ledger_webhook_open_circuits) > 0
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: A webhook endpoint's circuit breaker has been open for 15 minutes
+          description: "{{ $value | humanize }} endpoint(s) are failing every probe; their deliveries are held."
+          runbook: docs/runbook.md#ledgerwebhookcircuitopen
+
       - alert: LedgerWebhookFailureRatioHigh
         expr: |
           ledger:webhook_attempt_failure_ratio:rate15m > 0.5

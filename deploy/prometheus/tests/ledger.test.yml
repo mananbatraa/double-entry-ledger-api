@@ -252,6 +252,31 @@ tests:
               description: A receiver keeps failing; its deliveries are backing off toward dead.
               runbook: docs/runbook.md#ledgerwebhookreceiverfailing
 
+  - name: a circuit open for 15 minutes opens a ticket, a short trip does not
+    interval: 1m
+    input_series:
+      # Two API processes report the same state; a 5-minute trip that recovers is fine.
+      - series: ledger_webhook_open_circuits{instance="api-1:8000"}
+        values: "0x5 1x5 0x5 2x30"
+      - series: ledger_webhook_open_circuits{instance="api-2:8000"}
+        values: "0x5 1x5 0x5 2x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: LedgerWebhookCircuitOpen
+        exp_alerts: []
+      # Open since 18m: pending until 33m.
+      - eval_time: 32m
+        alertname: LedgerWebhookCircuitOpen
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: LedgerWebhookCircuitOpen
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: A webhook endpoint's circuit breaker has been open for 15 minutes
+              description: "2 endpoint(s) are failing every probe; their deliveries are held."
+              runbook: docs/runbook.md#ledgerwebhookcircuitopen
+
   - name: failure ratio needs both a high ratio and real volume
     interval: 1m
     input_series:
