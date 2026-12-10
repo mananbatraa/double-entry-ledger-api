@@ -217,11 +217,12 @@ Ledger-Signature: t=1765320000,v1=5f2c…[,v1=… during a secret rotation]
 ```python
 import hashlib, hmac, time
 
+
 def verify(secret: str, header: str, raw_body: bytes, tolerance: int = 300) -> None:
     parts = [p.split("=", 1) for p in header.split(",")]
     t = int(next(v for k, v in parts if k == "t"))
     if abs(time.time() - t) > tolerance:
-        raise ValueError("stale timestamp")          # blocks replay of captured requests
+        raise ValueError("stale timestamp")  # blocks replay of captured requests
     expected = hmac.new(secret.encode(), f"{t}.".encode() + raw_body, hashlib.sha256).hexdigest()
     if not any(hmac.compare_digest(expected, v) for k, v in parts if k == "v1"):
         raise ValueError("bad signature")
