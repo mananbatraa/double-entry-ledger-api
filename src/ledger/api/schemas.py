@@ -8,8 +8,16 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ledger.domain import MAX_AMOUNT, AccountType, Direction
-from ledger.models import Account, JournalEntry, Posting
+from ledger.domain import MAX_AMOUNT, AccountType, DeliveryStatus, Direction
+from ledger.models import (
+    Account,
+    JournalEntry,
+    Posting,
+    WebhookAttempt,
+    WebhookDelivery,
+    WebhookEndpoint,
+    WebhookEvent,
+)
 from ledger.services.ledger import BalanceAsOf, TrialBalanceLine
 
 Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
@@ -67,6 +75,31 @@ class ReversalCreate(_In):
     description: Annotated[str, StringConstraints(max_length=1000)] | None = None
     effective_date: dt.date | None = None
     metadata: Metadata
+
+
+EventTypeName = Annotated[str, StringConstraints(min_length=1, max_length=100)]
+Url = Annotated[str, StringConstraints(min_length=8, max_length=2000)]
+
+
+class WebhookEndpointCreate(_In):
+    url: Url = Field(description="https URL that receives POSTed events")
+    description: Annotated[str, StringConstraints(max_length=500)] = ""
+    event_types: list[EventTypeName] = Field(
+        default_factory=list, max_length=20, description="Empty list subscribes to every type"
+    )
+
+
+class WebhookEndpointUpdate(_In):
+    url: Url | None = None
+    description: Annotated[str, StringConstraints(max_length=500)] | None = None
+    event_types: list[EventTypeName] | None = Field(default=None, max_length=20)
+    enabled: bool | None = None
+
+
+class RedeliverRequest(_In):
+    max_attempts: int | None = Field(
+        default=None, ge=1, le=50, description="Fresh attempt budget (server default if unset)"
+    )
 
 
 # --------------------------------------------------------------------------- responses
@@ -220,6 +253,108 @@ class IntegrityOut(BaseModel):
     accounts_checked: int
     drifted_accounts: list[dict[str, Any]]
     unbalanced_entries: list[str]
+
+
+class WebhookEndpointOut(BaseModel):
+    id: uuid.UUID
+    url: str
+    description: str
+    event_types: list[str]
+    enabled: bool
+    disabled_reason: str | None
+    previous_secret_expires_at: dt.datetime | None
+    created_at: dt.datetime
+
+    @classmethod
+    def of(cls, e: WebhookEndpoint) -> WebhookEndpointOut:
+        return cls(
+            id=e.id,
+            url=e.url,
+            description=e.description,
+            event_types=list(e.event_types),
+            enabled=e.enabled,
+            disabled_reason=e.disabled_reason,
+            previous_secret_expires_at=e.previous_secret_expires_at,
+            created_at=e.created_at,
+        )
+
+
+class WebhookEndpointWithSecret(WebhookEndpointOut):
+    """Returned only on create and rotate: the signing secret is not readable later."""
+
+    secret: str
+
+    @classmethod
+    def of(cls, e: WebhookEndpoint) -> WebhookEndpointWithSecret:
+        return cls(**WebhookEndpointOut.of(e).model_dump(), secret=e.secret)
+
+
+class EventOut(BaseModel):
+    id: uuid.UUID
+    seq: int
+    type: str
+    created_at: dt.datetime
+    data: dict[str, Any]
+
+    @classmethod
+    def of(cls, e: WebhookEvent) -> EventOut:
+        return cls(id=e.id, seq=e.seq, type=e.type, created_at=e.created_at, data=e.payload)
+
+
+class WebhookAttemptOut(BaseModel):
+    attempt: int
+    status_code: int | None
+    error: str | None
+    response_body: str | None
+    duration_ms: int
+    created_at: dt.datetime
+
+    @classmethod
+    def of(cls, a: WebhookAttempt) -> WebhookAttemptOut:
+        return cls(
+            attempt=a.attempt,
+            status_code=a.status_code,
+            error=a.error,
+            response_body=a.response_body,
+            duration_ms=a.duration_ms,
+            created_at=a.created_at,
+        )
+
+
+class WebhookDeliveryOut(BaseModel):
+    id: uuid.UUID
+    endpoint_id: uuid.UUID
+    event_id: uuid.UUID
+    event_seq: int
+    event_type: str
+    status: DeliveryStatus
+    attempts: int
+    max_attempts: int
+    next_attempt_at: dt.datetime | None
+    last_status_code: int | None
+    last_error: str | None
+    delivered_at: dt.datetime | None
+    created_at: dt.datetime
+    attempt_log: list[WebhookAttemptOut] | None = None
+
+    @classmethod
+    def of(cls, d: WebhookDelivery, *, with_attempts: bool = False) -> WebhookDeliveryOut:
+        return cls(
+            id=d.id,
+            endpoint_id=d.endpoint_id,
+            event_id=d.event_id,
+            event_seq=d.event.seq,
+            event_type=d.event.type,
+            status=d.status,
+            attempts=d.attempts,
+            max_attempts=d.max_attempts,
+            next_attempt_at=d.next_attempt_at if d.status is DeliveryStatus.PENDING else None,
+            last_status_code=d.last_status_code,
+            last_error=d.last_error,
+            delivered_at=d.delivered_at,
+            created_at=d.created_at,
+            attempt_log=[WebhookAttemptOut.of(a) for a in d.attempt_log] if with_attempts else None,
+        )
 
 
 class Problem(BaseModel):

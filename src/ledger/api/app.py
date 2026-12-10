@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from ledger.api import webhooks
 from ledger.api.routes import health, router
 from ledger.config import Settings, get_settings
 from ledger.db import Database, is_retryable, sqlstate
@@ -77,8 +78,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         title="Double-entry ledger API",
         version="0.1.0",
         description=(
-            "Balanced journal entries, immutable postings, concurrency-safe balances "
-            "and idempotency keys. Amounts are integers in minor units."
+            "Balanced journal entries, immutable postings, concurrency-safe balances, "
+            "idempotency keys and signed webhooks. Amounts are integers in minor units."
         ),
         lifespan=lifespan,
     )
@@ -90,4 +91,5 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.add_exception_handler(DBAPIError, _db_error)
     app.include_router(health)
     app.include_router(router)
+    app.include_router(webhooks.router)
     return app
