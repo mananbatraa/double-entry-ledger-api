@@ -1,0 +1,168 @@
+# Recording and alerting rules for the ledger API and its webhook worker.
+# Unit tests: deploy/prometheus/tests/ledger.test.yml (promtool test rules).
+# Runbooks: docs/runbook.md, one section per alert.
+#
+# SLO: 99.9% of API requests succeed (non-5xx) over 30 days, error budget 0.1%.
+# Burn-rate alerts follow the multiwindow pattern from the Google SRE workbook:
+# page when the last hour AND the last 5 minutes burn budget 14.4x too fast (2% of the
+# monthly budget in one hour), ticket at 6x over 6 hours confirmed by 30 minutes.
+# Queue-state gauges (ledger_webhook_*_deliveries, *_seconds) are computed from
+# Postgres by every API process at scrape time, so rules aggregate them with max().
+
+groups:
+  - name: ledger-recording
+    # "or vector(0)": with no 5xx series yet, the ratio is 0, not missing (an empty
+    # numerator would leave the availability panel blank until the first failure).
+    rules:
+      - record: ledger:http_error_ratio:rate5m
+        expr: |
+          (sum(rate(ledger_http_requests_total{status=~"5.."}[5m])) or vector(0))
+          / sum(rate(ledger_http_requests_total[5m]))
+      - record: ledger:http_error_ratio:rate30m
+        expr: |
+          (sum(rate(ledger_http_requests_total{status=~"5.."}[30m])) or vector(0))
+          / sum(rate(ledger_http_requests_total[30m]))
+      - record: ledger:http_error_ratio:rate1h
+        expr: |
+          (sum(rate(ledger_http_requests_total{status=~"5.."}[1h])) or vector(0))
+          / sum(rate(ledger_http_requests_total[1h]))
+      - record: ledger:http_error_ratio:rate6h
+        expr: |
+          (sum(rate(ledger_http_requests_total{status=~"5.."}[6h])) or vector(0))
+          / sum(rate(ledger_http_requests_total[6h]))
+      - record: route:ledger_http_request_duration_seconds:p99_5m
+        expr: |
+          histogram_quantile(0.99,
+            sum by (method, route, le) (rate(ledger_http_request_duration_seconds_bucket[5m])))
+      - record: ledger:webhook_attempt_failure_ratio:rate15m
+        expr: |
+          (sum(rate(ledger_webhook_attempts_total{outcome!="success"}[15m])) or vector(0))
+          / sum(rate(ledger_webhook_attempts_total[15m]))
+
+  - name: ledger-api
+    rules:
+      - alert: LedgerAPIDown
+        expr: up{job="ledger-api"} == 0 or absent(up{job="ledger-api"})
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: Ledger API is not answering scrapes
+          description: Prometheus has not scraped {{ $labels.instance }} for 2 minutes.
+          runbook: docs/runbook.md#ledgerapidown
+
+      - alert: LedgerAPIErrorBudgetBurnFast
+        expr: |
+          ledger:http_error_ratio:rate1h > (14.4 * 0.001)
+          and ledger:http_error_ratio:rate5m > (14.4 * 0.001)
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: Ledger API is burning its error budget 14x too fast
+          description: "{{ $value | humanizePercentage }} of requests failed over the last hour (SLO 99.9%)."
+          runbook: docs/runbook.md#ledgerapierrorbudgetburnfast
+
+      - alert: LedgerAPIErrorBudgetBurnSlow
+        expr: |
+          ledger:http_error_ratio:rate6h > (6 * 0.001)
+          and ledger:http_error_ratio:rate30m > (6 * 0.001)
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: Ledger API is burning its error budget 6x too fast
+          description: "{{ $value | humanizePercentage }} of requests failed over 6 hours (SLO 99.9%)."
+          runbook: docs/runbook.md#ledgerapierrorbudgetburnslow
+
+      - alert: LedgerAPIHighLatency
+        expr: route:ledger_http_request_duration_seconds:p99_5m{method="POST"} > 1
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "p99 latency of {{ $labels.method }} {{ $labels.route }} is above 1s"
+          description: "p99 is {{ $value | humanizeDuration }} over the last 5 minutes."
+          runbook: docs/runbook.md#ledgerapihighlatency
+
+      - alert: LedgerTransactionContention
+        expr: sum(increase(ledger_tx_retries_exhausted_total[10m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Ledger transactions are failing after exhausting conflict retries
+          description: "{{ $value | humanize }} transaction(s) answered 503 in 10 minutes: hot accounts or lock contention."
+          runbook: docs/runbook.md#ledgertransactioncontention
+
+      - alert: LedgerStateScrapeFailing
+        expr: max(ledger_state_scrape_success) == 0
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: The API cannot read webhook queue state from Postgres
+          description: Queue gauges are missing, so webhook backlog alerts are blind.
+          runbook: docs/runbook.md#ledgerstatescrapefailing
+
+  - name: ledger-webhooks
+    rules:
+      - alert: LedgerWebhookWorkerDown
+        expr: up{job="ledger-webhook-worker"} == 0 or absent(up{job="ledger-webhook-worker"})
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: The webhook worker is not answering scrapes
+          description: No webhooks are being sent while the worker is down; events queue up.
+          runbook: docs/runbook.md#ledgerwebhookworkerdown
+
+      - alert: LedgerWebhookWorkerStalled
+        # job filter: API processes also import the gauge and export it as 0.
+        expr: time() - max(ledger_webhook_worker_last_poll_timestamp_seconds{job="ledger-webhook-worker"}) > 120
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: The webhook worker has not polled the queue for over 2 minutes
+          description: The process is up but its loop is stuck (last poll {{ $value | humanizeDuration }} ago).
+          runbook: docs/runbook.md#ledgerwebhookworkerstalled
+
+      - alert: LedgerWebhookBacklog
+        expr: max(ledger_webhook_delivery_lag_seconds) > 120
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: Webhook deliveries are overdue by more than 2 minutes
+          description: The worker is not keeping up; the most overdue delivery is {{ $value | humanizeDuration }} late.
+          runbook: docs/runbook.md#ledgerwebhookbacklog
+
+      - alert: LedgerWebhookReceiverFailing
+        expr: max(ledger_webhook_oldest_pending_age_seconds) > 1800
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: A webhook event has been undelivered for over 30 minutes
+          description: A receiver keeps failing; its deliveries are backing off toward dead.
+          runbook: docs/runbook.md#ledgerwebhookreceiverfailing
+
+      - alert: LedgerWebhookFailureRatioHigh
+        expr: |
+          ledger:webhook_attempt_failure_ratio:rate15m > 0.5
+          and sum(rate(ledger_webhook_attempts_total[15m])) * 900 >= 20
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: More than half of webhook attempts are failing
+          description: "{{ $value | humanizePercentage }} of attempts failed over 15 minutes."
+          runbook: docs/runbook.md#ledgerwebhookfailureratiohigh
+
+      - alert: LedgerWebhookDeliveriesDead
+        expr: |
+          sum(increase(ledger_webhook_deliveries_settled_total{status="dead",reason!="endpoint_disabled"}[30m])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: Webhook deliveries were given up on
+          description: "{{ $value | humanize }} delivery(ies) went dead in 30 minutes (attempts exhausted or 410 Gone)."
+          runbook: docs/runbook.md#ledgerwebhookdeliveriesdead
+
+  - name: ledger-reconciliation
+    rules:
+      - alert: LedgerReconciliationExceptions
+        expr: sum(increase(ledger_reconciliations_total{status="exceptions"}[1h])) > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: A statement reconciliation finished with exceptions
+          description: "{{ $value | humanize }} run(s) in the last hour did not reconcile; review their items."
+          runbook: docs/runbook.md#ledgerreconciliationexceptions

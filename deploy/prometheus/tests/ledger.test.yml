@@ -1,0 +1,335 @@
+# promtool test rules deploy/prometheus/tests/ledger.test.yml
+# Every alert in rules/ledger.yml has a firing case and, where a threshold matters, a
+# case just under it (tests/test_observability.py checks the coverage).
+rule_files:
+  - ../rules/ledger.yml
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------- availability
+  - name: api down and worker down
+    interval: 1m
+    input_series:
+      - series: up{job="ledger-api", instance="api:8000"}
+        values: "1 1 0x10"
+      - series: up{job="ledger-webhook-worker", instance="webhook-worker:9101"}
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LedgerAPIDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LedgerAPIDown
+        exp_alerts:
+          - exp_labels: { severity: page, job: ledger-api, instance: "api:8000" }
+            exp_annotations:
+              summary: Ledger API is not answering scrapes
+              description: Prometheus has not scraped api:8000 for 2 minutes.
+              runbook: docs/runbook.md#ledgerapidown
+      - eval_time: 6m
+        alertname: LedgerWebhookWorkerDown
+        exp_alerts: []
+
+  - name: worker never scraped at all
+    interval: 1m
+    input_series:
+      - series: up{job="ledger-api", instance="api:8000"}
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LedgerWebhookWorkerDown
+        exp_alerts:
+          - exp_labels: { severity: page, job: ledger-webhook-worker }
+            exp_annotations:
+              summary: The webhook worker is not answering scrapes
+              description: No webhooks are being sent while the worker is down; events queue up.
+              runbook: docs/runbook.md#ledgerwebhookworkerdown
+
+  # ------------------------------------------------------------- error budget
+  - name: error ratio is 0, not missing, before the first 5xx
+    interval: 1m
+    input_series:
+      - series: ledger_http_requests_total{method="POST", route="/v1/transfers", status="201"}
+        values: "0+60x20"
+    promql_expr_test:
+      - expr: ledger:http_error_ratio:rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: ledger:http_error_ratio:rate5m
+            value: 0
+      - expr: ledger:http_error_ratio:rate1h
+        eval_time: 10m
+        exp_samples:
+          - labels: ledger:http_error_ratio:rate1h
+            value: 0
+
+  - name: fast burn pages, healthy traffic does not
+    interval: 1m
+    input_series:
+      # 1 request/s, 5% of them 5xx: 50x the 0.1% budget.
+      - series: ledger_http_requests_total{method="POST", route="/v1/transfers", status="201"}
+        values: "0+57x90"
+      - series: ledger_http_requests_total{method="POST", route="/v1/transfers", status="503"}
+        values: "0+3x90"
+      # Healthy route on its own would be fine; the SLO is over all requests.
+      - series: ledger_http_requests_total{method="GET", route="/v1/accounts/{account_id}", status="200"}
+        values: "0+60x90"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LedgerAPIErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: Ledger API is burning its error budget 14x too fast
+              description: "2.5% of requests failed over the last hour (SLO 99.9%)."
+              runbook: docs/runbook.md#ledgerapierrorbudgetburnfast
+
+  - name: error ratio under the fast threshold does not page
+    interval: 1m
+    input_series:
+      # 1% errors: 10x budget, under 14.4x.
+      - series: ledger_http_requests_total{method="POST", route="/v1/entries", status="201"}
+        values: "0+99x420"
+      - series: ledger_http_requests_total{method="POST", route="/v1/entries", status="500"}
+        values: "0+1x420"
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: LedgerAPIErrorBudgetBurnFast
+        exp_alerts: []
+      # ... but 10x for 6 hours is a slow burn: ticket.
+      - eval_time: 400m
+        alertname: LedgerAPIErrorBudgetBurnSlow
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: Ledger API is burning its error budget 6x too fast
+              description: "1% of requests failed over 6 hours (SLO 99.9%)."
+              runbook: docs/runbook.md#ledgerapierrorbudgetburnslow
+
+  - name: a short spike does not open a slow-burn ticket
+    interval: 1m
+    input_series:
+      - series: ledger_http_requests_total{method="POST", route="/v1/entries", status="201"}
+        values: "0+100x420"
+      # 20 minutes of 50% errors early on, then clean: the 30m window has recovered.
+      - series: ledger_http_requests_total{method="POST", route="/v1/entries", status="500"}
+        values: "0x100 0+100x20 2000x300"
+    alert_rule_test:
+      - eval_time: 400m
+        alertname: LedgerAPIErrorBudgetBurnSlow
+        exp_alerts: []
+
+  # ------------------------------------------------------------------- latency
+  - name: slow POSTs open a ticket, slow GETs do not
+    interval: 1m
+    input_series:
+      - series: ledger_http_request_duration_seconds_bucket{method="POST", route="/v1/transfers", le="0.5"}
+        values: "0+10x30"
+      - series: ledger_http_request_duration_seconds_bucket{method="POST", route="/v1/transfers", le="1"}
+        values: "0+10x30"
+      - series: ledger_http_request_duration_seconds_bucket{method="POST", route="/v1/transfers", le="2.5"}
+        values: "0+100x30"
+      - series: ledger_http_request_duration_seconds_bucket{method="POST", route="/v1/transfers", le="+Inf"}
+        values: "0+100x30"
+      - series: ledger_http_request_duration_seconds_bucket{method="GET", route="/v1/reports/trial-balance", le="1"}
+        values: "0x30"
+      - series: ledger_http_request_duration_seconds_bucket{method="GET", route="/v1/reports/trial-balance", le="+Inf"}
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: LedgerAPIHighLatency
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LedgerAPIHighLatency
+        exp_alerts:
+          - exp_labels: { severity: ticket, method: POST, route: /v1/transfers }
+            exp_annotations:
+              summary: "p99 latency of POST /v1/transfers is above 1s"
+              description: "p99 is 2.483s over the last 5 minutes."
+              runbook: docs/runbook.md#ledgerapihighlatency
+
+  # ---------------------------------------------------------------- contention
+  - name: exhausted retries open a ticket
+    interval: 1m
+    input_series:
+      - series: ledger_tx_retries_exhausted_total{sqlstate="40P01"}
+        values: "0x10 1 2 2x10"
+      - series: ledger_tx_retries_total{sqlstate="40001"}
+        values: "0+50x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LedgerTransactionContention
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: LedgerTransactionContention
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: Ledger transactions are failing after exhausting conflict retries
+              description: "2 transaction(s) answered 503 in 10 minutes: hot accounts or lock contention."
+              runbook: docs/runbook.md#ledgertransactioncontention
+      - eval_time: 30m
+        alertname: LedgerTransactionContention
+        exp_alerts: []
+
+  - name: state scrape failing
+    interval: 1m
+    input_series:
+      - series: ledger_state_scrape_success{instance="api:8000"}
+        values: "1x3 0x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LedgerStateScrapeFailing
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LedgerStateScrapeFailing
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: The API cannot read webhook queue state from Postgres
+              description: Queue gauges are missing, so webhook backlog alerts are blind.
+              runbook: docs/runbook.md#ledgerstatescrapefailing
+
+  # ------------------------------------------------------------------- webhooks
+  - name: worker stalled while up
+    interval: 1m
+    input_series:
+      - series: up{job="ledger-webhook-worker", instance="webhook-worker:9101"}
+        values: "1x20"
+      # Polls every minute until t=5m, then the timestamp stops moving.
+      - series: ledger_webhook_worker_last_poll_timestamp_seconds{job="ledger-webhook-worker", instance="webhook-worker:9101"}
+        values: "0+60x5 300x15"
+      # The API exports the same gauge as 0; it must not make the worker look stalled.
+      - series: ledger_webhook_worker_last_poll_timestamp_seconds{job="ledger-api", instance="api:8000"}
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LedgerWebhookWorkerStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: LedgerWebhookWorkerStalled
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: The webhook worker has not polled the queue for over 2 minutes
+              description: The process is up but its loop is stuck (last poll 5m 0s ago).
+              runbook: docs/runbook.md#ledgerwebhookworkerstalled
+      - eval_time: 10m
+        alertname: LedgerWebhookWorkerDown
+        exp_alerts: []
+
+  - name: backlog pages, a receiver that keeps failing opens a ticket
+    interval: 1m
+    input_series:
+      # Two API processes report the same queue state; max() must not double it.
+      - series: ledger_webhook_delivery_lag_seconds{instance="api-1:8000"}
+        values: "0 30 90 150 210 270 330 390 450 510 570"
+      - series: ledger_webhook_delivery_lag_seconds{instance="api-2:8000"}
+        values: "0 30 90 150 210 270 330 390 450 510 570"
+      - series: ledger_webhook_oldest_pending_age_seconds{instance="api-1:8000"}
+        values: "0+300x20"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LedgerWebhookBacklog
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: LedgerWebhookBacklog
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: Webhook deliveries are overdue by more than 2 minutes
+              description: The worker is not keeping up; the most overdue delivery is 8m 30s late.
+              runbook: docs/runbook.md#ledgerwebhookbacklog
+      - eval_time: 9m
+        alertname: LedgerWebhookReceiverFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: LedgerWebhookReceiverFailing
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: A webhook event has been undelivered for over 30 minutes
+              description: A receiver keeps failing; its deliveries are backing off toward dead.
+              runbook: docs/runbook.md#ledgerwebhookreceiverfailing
+
+  - name: failure ratio needs both a high ratio and real volume
+    interval: 1m
+    input_series:
+      - series: ledger_webhook_attempts_total{outcome="success"}
+        values: "0+2x40"
+      - series: ledger_webhook_attempts_total{outcome="http_error"}
+        values: "0+6x40"
+      # A quiet hour: one failing ping a minute is 100% failures but only 15 attempts.
+      - series: ledger_webhook_attempts_total{outcome="network_error", job="quiet"}
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: LedgerWebhookFailureRatioHigh
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: LedgerWebhookFailureRatioHigh
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: More than half of webhook attempts are failing
+              description: "75% of attempts failed over 15 minutes."
+              runbook: docs/runbook.md#ledgerwebhookfailureratiohigh
+
+  - name: low-volume failures do not open a ratio ticket
+    interval: 1m
+    input_series:
+      - series: ledger_webhook_attempts_total{outcome="network_error"}
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LedgerWebhookFailureRatioHigh
+        exp_alerts: []
+
+  - name: dead deliveries open a ticket, disabled endpoints do not
+    interval: 1m
+    input_series:
+      - series: ledger_webhook_deliveries_settled_total{status="dead", reason="endpoint_disabled"}
+        values: "0+5x60"
+      - series: ledger_webhook_deliveries_settled_total{status="succeeded", reason="delivered"}
+        values: "0+100x60"
+      - series: ledger_webhook_deliveries_settled_total{status="dead", reason="attempts_exhausted"}
+        values: "0x20 1x40"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LedgerWebhookDeliveriesDead
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: LedgerWebhookDeliveriesDead
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: Webhook deliveries were given up on
+              description: "1 delivery(ies) went dead in 30 minutes (attempts exhausted or 410 Gone)."
+              runbook: docs/runbook.md#ledgerwebhookdeliveriesdead
+      - eval_time: 58m
+        alertname: LedgerWebhookDeliveriesDead
+        exp_alerts: []
+
+  # ------------------------------------------------------------- reconciliation
+  - name: reconciliation exceptions
+    interval: 1m
+    input_series:
+      - series: ledger_reconciliations_total{status="reconciled"}
+        values: "0+1x120"
+      - series: ledger_reconciliations_total{status="exceptions"}
+        values: "0x30 1x90"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LedgerReconciliationExceptions
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: LedgerReconciliationExceptions
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: A statement reconciliation finished with exceptions
+              description: "1 run(s) in the last hour did not reconcile; review their items."
+              runbook: docs/runbook.md#ledgerreconciliationexceptions
+      - eval_time: 100m
+        alertname: LedgerReconciliationExceptions
+        exp_alerts: []
