@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from ledger.api import webhooks
+from ledger.api import reconciliations, webhooks
 from ledger.api.routes import health, router
 from ledger.config import Settings, get_settings
 from ledger.db import Database, is_retryable, sqlstate
@@ -79,7 +79,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         version="0.1.0",
         description=(
             "Balanced journal entries, immutable postings, concurrency-safe balances, "
-            "idempotency keys and signed webhooks. Amounts are integers in minor units."
+            "idempotency keys, signed webhooks and statement reconciliation. "
+            "Amounts are integers in minor units."
         ),
         lifespan=lifespan,
     )
@@ -92,4 +93,5 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.include_router(health)
     app.include_router(router)
     app.include_router(webhooks.router)
+    app.include_router(reconciliations.router)
     return app

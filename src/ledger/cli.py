@@ -1,5 +1,5 @@
 """``ledger`` command: serve the API, run migrations, verify integrity, purge old keys,
-run the webhook delivery worker."""
+run the webhook delivery worker, reconcile a statement CSV."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from ledger.db import Database
 
 if TYPE_CHECKING:
     from alembic.config import Config
+    from sqlalchemy.orm import Session
 
 
 def _alembic_config() -> Config:
@@ -119,6 +120,52 @@ def cmd_webhooks_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reconcile(args: argparse.Namespace) -> int:
+
+    from ledger.api.schemas import ReconciliationItemOut, ReconciliationOut
+    from ledger.domain import ReconciliationItemKind, ReconciliationStatus
+    from ledger.reconciliation import service as rec
+    from ledger.services.ledger import get_account_by_code
+
+    settings = get_settings()
+    content = Path(args.statement).read_bytes()
+    db = Database(settings)
+    try:
+
+        def tx(s: Session) -> tuple[dict[str, object], list[dict[str, object]]]:
+            account = get_account_by_code(s, args.account)
+            run = rec.reconcile_csv(
+                s,
+                account.id,
+                content,
+                statement_filename=Path(args.statement).name,
+                window_days=(
+                    settings.reconciliation_window_days if args.window is None else args.window
+                ),
+                period_start=args.period_start,
+                period_end=args.period_end,
+                statement_opening_balance=args.opening_balance,
+                statement_closing_balance=args.closing_balance,
+                max_lines=settings.reconciliation_max_lines,
+            )
+            exceptions = [
+                ReconciliationItemOut.of(i).model_dump(mode="json")
+                for i in rec.list_items(
+                    s,
+                    run.id,
+                    limit=args.show,
+                    kinds=[k for k in ReconciliationItemKind if k.value != "matched"],
+                )
+            ]
+            return ReconciliationOut.of(run).model_dump(mode="json"), exceptions
+
+        summary, exceptions = db.transact(tx)
+    finally:
+        db.dispose()
+    print(json.dumps({**summary, "exceptions": exceptions}, indent=2))
+    return 0 if summary["status"] == ReconciliationStatus.RECONCILED.value else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ledger", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -143,6 +190,20 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("webhooks-worker", help="send queued webhook deliveries")
     p.add_argument("--once", action="store_true", help="process one batch and exit")
     p.set_defaults(fn=cmd_webhooks_worker)
+
+    p = sub.add_parser(
+        "reconcile",
+        help="match a statement CSV against an account; exit 0 if reconciled, 2 if not",
+    )
+    p.add_argument("statement", help="path to the statement CSV")
+    p.add_argument("--account", required=True, help="account code, e.g. assets:bank:operating")
+    p.add_argument("--window", type=int, default=None, help="date tolerance in days")
+    p.add_argument("--period-start", type=dt.date.fromisoformat, default=None)
+    p.add_argument("--period-end", type=dt.date.fromisoformat, default=None)
+    p.add_argument("--opening-balance", type=int, default=None, help="minor units")
+    p.add_argument("--closing-balance", type=int, default=None, help="minor units")
+    p.add_argument("--show", type=int, default=50, help="exceptions to print (default 50)")
+    p.set_defaults(fn=cmd_reconcile)
 
     args = parser.parse_args(argv)
     code: int = args.fn(args)

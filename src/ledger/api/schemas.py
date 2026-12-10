@@ -8,11 +8,21 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from ledger.domain import MAX_AMOUNT, AccountType, DeliveryStatus, Direction
+from ledger.domain import (
+    MAX_AMOUNT,
+    AccountType,
+    DeliveryStatus,
+    Direction,
+    MatchMethod,
+    ReconciliationItemKind,
+    ReconciliationStatus,
+)
 from ledger.models import (
     Account,
     JournalEntry,
     Posting,
+    ReconciliationItem,
+    ReconciliationRun,
     WebhookAttempt,
     WebhookDelivery,
     WebhookEndpoint,
@@ -365,3 +375,146 @@ class Problem(BaseModel):
     status: int
     detail: str
     extra: dict[str, Any] | None = None
+
+
+# --------------------------------------------------------------------------- reconciliation
+
+
+class ReconciliationRequest(_In):
+    """What an idempotent reconciliation upload is fingerprinted on (the file by hash)."""
+
+    account_id: uuid.UUID
+    statement_sha256: str
+    statement_filename: str | None
+    date_window_days: int
+    period_start: dt.date | None
+    period_end: dt.date | None
+    opening_balance: int | None
+    closing_balance: int | None
+
+
+class ReconciliationOut(BaseModel):
+    id: uuid.UUID
+    seq: int
+    account_id: uuid.UUID
+    currency: str
+    status: ReconciliationStatus
+    statement_sha256: str
+    statement_filename: str | None
+    period_start: dt.date
+    period_end: dt.date
+    date_window_days: int
+    statement_lines: int
+    matched: int
+    amount_mismatches: int
+    statement_only: int
+    ledger_only: int
+    statement_total: int = Field(description="Sum of statement amounts (signed minor units)")
+    ledger_total: int = Field(description="Net ledger movement dated inside the period")
+    ledger_opening_balance: int
+    ledger_closing_balance: int
+    adjusted_opening_balance: int = Field(
+        description="Ledger opening balance minus entries dated before the period that "
+        "matched a statement line inside it (they cleared at the bank later)"
+    )
+    adjusted_closing_balance: int = Field(
+        description="Ledger closing balance plus entries dated after the period that "
+        "matched a statement line inside it; compared with statement_closing_balance"
+    )
+    statement_opening_balance: int | None
+    statement_closing_balance: int | None
+    closing_difference: int | None = Field(
+        description="statement_closing_balance - adjusted_closing_balance, when one was given"
+    )
+    created_at: dt.datetime
+
+    @classmethod
+    def of(cls, r: ReconciliationRun) -> ReconciliationOut:
+        return cls(
+            id=r.id,
+            seq=r.seq,
+            account_id=r.account_id,
+            currency=r.currency,
+            status=r.status,
+            statement_sha256=r.statement_sha256,
+            statement_filename=r.statement_filename,
+            period_start=r.period_start,
+            period_end=r.period_end,
+            date_window_days=r.date_window_days,
+            statement_lines=r.statement_lines,
+            matched=r.matched,
+            amount_mismatches=r.amount_mismatches,
+            statement_only=r.statement_only,
+            ledger_only=r.ledger_only,
+            statement_total=r.statement_total,
+            ledger_total=r.ledger_total,
+            ledger_opening_balance=r.ledger_opening_balance,
+            ledger_closing_balance=r.ledger_closing_balance,
+            adjusted_opening_balance=r.adjusted_opening_balance,
+            adjusted_closing_balance=r.adjusted_closing_balance,
+            statement_opening_balance=r.statement_opening_balance,
+            statement_closing_balance=r.statement_closing_balance,
+            closing_difference=(
+                None
+                if r.statement_closing_balance is None
+                else r.statement_closing_balance - r.adjusted_closing_balance
+            ),
+            created_at=r.created_at,
+        )
+
+
+class StatementSide(BaseModel):
+    line: int
+    date: dt.date
+    amount: int
+    reference: str | None
+    description: str | None
+    transaction_id: str | None
+
+
+class LedgerSide(BaseModel):
+    entry_id: uuid.UUID
+    date: dt.date
+    amount: int
+    external_ref: str | None
+
+
+class ReconciliationItemOut(BaseModel):
+    position: int
+    kind: ReconciliationItemKind
+    method: MatchMethod | None
+    statement: StatementSide | None
+    ledger: LedgerSide | None
+    difference: int | None = Field(description="statement amount - ledger amount, when paired")
+
+    @classmethod
+    def of(cls, i: ReconciliationItem) -> ReconciliationItemOut:
+        statement = ledger = None
+        if i.statement_line is not None:
+            assert i.statement_date is not None
+            assert i.statement_amount is not None
+            statement = StatementSide(
+                line=i.statement_line,
+                date=i.statement_date,
+                amount=i.statement_amount,
+                reference=i.statement_reference,
+                description=i.statement_description,
+                transaction_id=i.statement_transaction_id,
+            )
+        if i.entry_id is not None:
+            assert i.ledger_date is not None
+            assert i.ledger_amount is not None
+            ledger = LedgerSide(
+                entry_id=i.entry_id,
+                date=i.ledger_date,
+                amount=i.ledger_amount,
+                external_ref=i.ledger_reference,
+            )
+        return cls(
+            position=i.position,
+            kind=i.kind,
+            method=i.method,
+            statement=statement,
+            ledger=ledger,
+            difference=i.difference,
+        )

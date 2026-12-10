@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -126,3 +128,31 @@ def test_cli_verify_fails_on_drift(
 def test_cli_migrate_is_idempotent(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     assert cli.main(["migrate"]) == 0
+
+
+def test_cli_reconcile(
+    client: TestClient,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    cash = create(client, "cash", "asset")
+    alice = create(client, "alice")
+    deposit(client, cash["id"], alice["id"], 1234)
+    today = dt.datetime.now(dt.UTC).date().isoformat()
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    good = tmp_path / "good.csv"
+    good.write_text(f"date,amount,memo\n{today},12.34,deposit\n")
+    assert cli.main(["reconcile", str(good), "--account", "cash", "--closing-balance", "1234"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["status"], out["matched"], out["exceptions"]) == ("reconciled", 1, [])
+    assert out["statement_filename"] == "good.csv"
+
+    bad = tmp_path / "bad.csv"
+    bad.write_text(f"date,amount,memo\n{today},12.34,deposit\n{today},-2.00,fee\n")
+    assert cli.main(["reconcile", str(bad), "--account", "cash", "--window", "0"]) == 2
+    out = json.loads(capsys.readouterr().out)
+    assert [e["kind"] for e in out["exceptions"]] == ["statement_only"]
+    assert out["date_window_days"] == 0
