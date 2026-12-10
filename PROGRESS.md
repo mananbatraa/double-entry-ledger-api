@@ -89,10 +89,13 @@ Handoff notes between build runs (slot Dec 9-10 2026).
   the first 5xx (blank availability panel), now `or vector(0)` with a promtool case; the
   API process also exports the worker's last-poll gauge as 0, so the stalled alert filters
   on `job="ledger-webhook-worker"`.
+- CI lesson: `docker compose --profile monitoring up prometheus grafana` re-ran `migrate`
+  and recreated the API (counters reset to nothing), so CI uses `--no-deps`.
 
 ## Test status
 - 262 tests passing locally (`uv run pytest`, ~22 s), ruff + format + mypy strict clean.
 - promtool: config, 19 rules, rule tests all SUCCESS (Prometheus v3.5.0 image).
+- CI green on 8ad2984 (lint, test, promtool rules, compose-smoke incl. monitoring check).
 - Smoke (with metrics checks) + monitoring-check passed locally against API (2 uvicorn
   workers), worker, receiver processes, with Prometheus and Grafana containers.
 
