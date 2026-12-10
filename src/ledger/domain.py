@@ -44,6 +44,21 @@ class AccountType(enum.StrEnum):
         return Direction.CREDIT
 
 
+class DeliveryStatus(enum.StrEnum):
+    """Lifecycle of one webhook event sent to one endpoint."""
+
+    PENDING = "pending"  # waiting for its next attempt (or in flight under a lease)
+    SUCCEEDED = "succeeded"
+    DEAD = "dead"  # gave up: attempts exhausted, endpoint gone (410) or disabled
+
+
+class EventType(enum.StrEnum):
+    ACCOUNT_CREATED = "account.created"
+    ENTRY_POSTED = "entry.posted"
+    ENTRY_REVERSED = "entry.reversed"
+    PING = "ping"
+
+
 @dataclass(frozen=True, slots=True)
 class PostingSpec:
     account_id: UUID

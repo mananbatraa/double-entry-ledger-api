@@ -40,7 +40,10 @@ class Database:
             max_overflow=settings.db_max_overflow,
             pool_pre_ping=True,
         )
-        self.sessions = sessionmaker(self.engine, expire_on_commit=False)
+        # Services that need configuration (e.g. the webhook outbox) read it from s.info.
+        self.sessions = sessionmaker(
+            self.engine, expire_on_commit=False, info={"settings": settings}
+        )
 
     @contextmanager
     def session(self) -> Iterator[Session]:

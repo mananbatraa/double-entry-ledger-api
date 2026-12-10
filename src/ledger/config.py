@@ -25,6 +25,26 @@ class Settings(BaseSettings):
     max_page_size: int = Field(default=200, ge=1)
     log_level: str = "INFO"
 
+    # Webhooks ---------------------------------------------------------------------
+    #: Allow plain-http endpoint URLs (local development and tests only).
+    webhook_allow_http: bool = False
+    #: Attempts per delivery before it is marked dead.
+    webhook_max_attempts: int = Field(default=8, ge=1, le=50)
+    #: Backoff before attempt n+1 is about base * 2**(n-1) seconds (jittered), capped.
+    webhook_backoff_base_seconds: float = Field(default=5.0, gt=0)
+    webhook_backoff_max_seconds: float = Field(default=3600.0, gt=0)
+    #: HTTP timeout for one delivery attempt.
+    webhook_timeout_seconds: float = Field(default=10.0, gt=0)
+    #: A claimed delivery is invisible to other workers this long; if the worker dies
+    #: mid-send, the delivery becomes due again afterwards (at-least-once).
+    webhook_lease_seconds: float = Field(default=60.0, gt=0)
+    #: Deliveries claimed per worker poll, and sent concurrently.
+    webhook_batch_size: int = Field(default=50, ge=1, le=500)
+    #: Sleep between polls when the queue is empty.
+    webhook_poll_interval_seconds: float = Field(default=1.0, gt=0)
+    #: How long the previous secret keeps signing after a rotation.
+    webhook_secret_grace_hours: int = Field(default=24, ge=0)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

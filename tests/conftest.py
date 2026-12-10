@@ -32,7 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE_URL = os.environ.get(
     "LEDGER_TEST_DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
 )
-TABLES = "postings, journal_entries, accounts, idempotency_keys"
+TABLES = (
+    "webhook_attempts, webhook_deliveries, webhook_events, webhook_endpoints, "
+    "postings, journal_entries, accounts, idempotency_keys"
+)
 
 
 def alembic_config(url: str) -> Config:

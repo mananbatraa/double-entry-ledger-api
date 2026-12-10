@@ -28,6 +28,7 @@ from ledger.domain import (
     MAX_AMOUNT,
     AccountType,
     Direction,
+    EventType,
     PostingSpec,
     net_by_account,
     reversal_of,
@@ -44,6 +45,8 @@ from ledger.errors import (
     ValidationFailed,
 )
 from ledger.models import Account, JournalEntry, Posting
+from ledger.webhooks import service as webhooks
+from ledger.webhooks.payloads import account_payload, entry_payload
 
 
 def _utc_today() -> dt.date:
@@ -85,6 +88,7 @@ def create_account(
             s.flush()
     except IntegrityError as exc:  # lost a race on the unique code
         raise Conflict(f"an account with code {code!r} already exists") from exc
+    webhooks.emit(s, EventType.ACCOUNT_CREATED, account_payload(account))
     return account
 
 
@@ -195,6 +199,9 @@ def post_entry(
     ]
     s.add(entry)
     s.flush()
+    # Outbox: the event commits (or rolls back) together with the entry.
+    kind = EventType.ENTRY_REVERSED if reverses_entry_id else EventType.ENTRY_POSTED
+    webhooks.emit(s, kind, entry_payload(entry))
     return entry
 
 
