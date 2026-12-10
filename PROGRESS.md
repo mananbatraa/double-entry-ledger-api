@@ -92,18 +92,45 @@ Handoff notes between build runs (slot Dec 9-10 2026).
 - CI lesson: `docker compose --profile monitoring up prometheus grafana` re-ran `migrate`
   and recreated the API (counters reset to nothing), so CI uses `--no-deps`.
 
-## Test status
-- 262 tests passing locally (`uv run pytest`, ~22 s), ruff + format + mypy strict clean.
-- promtool: config, 19 rules, rule tests all SUCCESS (Prometheus v3.5.0 image).
-- CI green on 8ad2984 (lint, test, promtool rules, compose-smoke incl. monitoring check).
-- Smoke (with metrics checks) + monitoring-check passed locally against API (2 uvicorn
-  workers), worker, receiver processes, with Prometheus and Grafana containers.
+### Run 5 (Dec 10, 4:40 PM)
+- Worker fairness (the run-4 dashboard showed a failing endpoint's retries crowding out
+  healthy ones):
+  - Fair share: the claim takes each endpoint's oldest due rows through a
+    `LATERAL ... LIMIT` (`LEDGER_WEBHOOK_MAX_PER_ENDPOINT`, default 10; new partial index
+    `(endpoint_id, next_attempt_at) WHERE pending`), then the oldest of those up to the
+    batch size. Ties ordered by created_at, id.
+  - Circuit breaker per endpoint (migration 0004: `consecutive_failures`,
+    `circuit_open_count`, `circuit_open_until`): opens after
+    `LEDGER_WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` (5) consecutive failures; held deliveries
+    spend no attempts; cooldown 30 s doubling per failed probe up to 900 s; half-open sends
+    exactly one probe (conditional UPDATE on the endpoint row); any success closes it.
+    Stragglers in flight when it opened add to the count but do not extend the cooldown.
+    Endpoint locks are taken in id order in the record transaction.
+  - API: `circuit {state, consecutive_failures, open_until}` on endpoints,
+    `POST /v1/webhook-endpoints/{id}/reset-circuit`; URL change and re-enable close it.
+  - Metrics: `ledger_webhook_circuit_transitions_total{to}`, scrape-time
+    `ledger_webhook_held_deliveries` and `ledger_webhook_open_circuits`; due/lag gauges now
+    exclude held rows, so one dead receiver no longer pages `LedgerWebhookBacklog`.
+    New ticket alert `LedgerWebhookCircuitOpen` (15m) with promtool test + runbook; Grafana
+    "Circuit breakers" panel and held line on "Queue"; smoke checks circuit state + gauges.
+- Bug caught by the competing-workers test while building this: with the due check only
+  inside the `IN (subquery)`, Postgres' re-check after a lock wait didn't see another
+  worker's lease and two workers sent the same delivery. The status/next_attempt_at
+  conditions are now repeated on the locked row (comment in `claim`).
+- `scripts/bench_fairness.py` (2,000 overdue deliveries on a broken endpoint, 200 healthy
+  events at 20/s): refused receiver, healthy p99 3,943 ms -> 74 ms and 4,545 -> 10 attempts
+  wasted; slow receiver (1 s timeouts), p50 41.9 s -> 39 ms, p99 44.4 s -> 1.0 s.
+  (Bench receiver needed request_queue_size 128, same lesson as run 2.)
 
-## Next steps (Dec 10 runs; the 10:40 PM run is the final polish)
-1. 4:40 PM: worker fairness: a failing endpoint's retries crowd out healthy endpoints
-   (seen on the dashboard under load). Options: per-endpoint concurrency cap in the claim
-   query, or circuit breaker that pushes a failing endpoint's due rows back. Benchmark
-   before/after with one refusing endpoint.
-2. Maybe: reconciliation "resolve" workflow (link an adjusting entry to an exception) as a
-   separate append-only table.
-3. 10:40 PM: final polish, README read-through, CI green check.
+## Test status
+- 284 tests passing locally (`uv run pytest`, ~30 s), ruff + format + mypy strict clean.
+- promtool: 20 rules, rule tests SUCCESS (Prometheus v3.5.0 image).
+- Smoke (incl. new circuit checks) passed locally against API (2 uvicorn workers), worker
+  and receiver processes.
+- CI: see the run for this push (recorded below once checked).
+
+## Next steps (Dec 10 10:40 PM run is the final polish)
+1. Final polish: README read-through, check CI green on all 4 jobs.
+2. Possible later work (not for this slot): send without waiting for the whole batch
+   (pipeline claims as slots free) to remove the remaining 1 s tail behind a slow
+   endpoint's probe; reconciliation "resolve" workflow as an append-only table.

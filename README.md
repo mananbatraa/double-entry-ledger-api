@@ -28,6 +28,7 @@ processor statements (CSV) against the ledger and records every exception.
 | Matching the outside world | Statement CSV reconciliation: reference, then amount + date window (a provably maximum matching), then reference with a different amount; boundary-adjusted opening/closing balance check; append-only runs and items, CSV exception report |
 | Operating it | Prometheus metrics counted only on commit, merged across uvicorn processes; queue state read from Postgres at scrape time; SLO burn-rate and webhook alerts with promtool tests and a runbook; provisioned Grafana dashboard |
 | Notifying other systems | Transactional outbox (event row commits with the entry), `SKIP LOCKED` worker pool, HMAC-SHA256 signatures with secret rotation, exponential backoff, dead-lettering and redelivery |
+| One bad receiver | Per-endpoint share of every batch and a per-endpoint circuit breaker (held deliveries spend no attempts, one half-open probe at a time): a healthy endpoint's p99 stayed at 74 ms next to a refusing one with 2,000 overdue retries, down from 3.9 s |
 
 ## Architecture
 
@@ -141,6 +142,7 @@ sequenceDiagram
 | `GET`/`PATCH` | `/v1/webhook-endpoints[/{id}]` | list, read, change URL/types, enable/disable |
 | `POST` | `/v1/webhook-endpoints/{id}/rotate-secret` | new secret; old one keeps signing for the grace period |
 | `POST` | `/v1/webhook-endpoints/{id}/ping` | queue a signed `ping` to that endpoint only |
+| `POST` | `/v1/webhook-endpoints/{id}/reset-circuit` | close a tripped circuit breaker: held deliveries go out on the next poll |
 | `GET` | `/v1/webhook-endpoints/{id}/deliveries?status=` | delivery history, cursor pagination |
 | `GET` | `/v1/webhook-deliveries/{id}` | one delivery with its full attempt log |
 | `POST` | `/v1/webhook-deliveries/{id}/redeliver` | send again with a fresh attempt budget |
@@ -213,6 +215,31 @@ overwrite a newer one.
 Deliveries are claimed oldest first, so one endpoint sees events in commit order while it
 is healthy; after a retry, a later event can overtake an earlier one. Every body carries
 `seq`, so receivers that care about order can detect it.
+
+**Fairness.** One broken receiver must not delay everyone else's events. Two mechanisms,
+both per endpoint:
+
+- *Fair share.* A claim takes each endpoint's oldest due rows through a `LATERAL ...
+  LIMIT` subquery (`LEDGER_WEBHOOK_MAX_PER_ENDPOINT`, default 10, over a partial index on
+  `(endpoint_id, next_attempt_at)`), then the oldest of those up to the batch size. A
+  backlog of overdue retries for one endpoint can no longer fill whole batches ahead of
+  another endpoint's fresh event. The share is per worker per poll.
+- *Circuit breaker.* After `LEDGER_WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` (default 5)
+  consecutive failed attempts the endpoint's circuit opens: its due deliveries are
+  **held**, spending no attempts, for `LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_SECONDS` (30 s,
+  doubled after each failed probe, capped by `..._COOLDOWN_MAX_SECONDS`, 15 min). Then it
+  is half-open: exactly one probe goes out (a conditional `UPDATE` on the endpoint row
+  makes competing workers agree on who sends it). Any success closes the circuit. A long
+  outage therefore costs a probe every few minutes instead of burning every delivery's
+  attempt budget into `dead`. Changing the URL, re-enabling the endpoint or
+  `POST .../reset-circuit` closes it by hand. Endpoints show `circuit.state`
+  (`closed`/`open`/`half_open`), `consecutive_failures` and `open_until`.
+
+| Circuit | Claims for that endpoint |
+|---|---|
+| closed | up to the fair share per batch |
+| open (`open_until` in the future) | none; deliveries are held and do not count as worker backlog |
+| half-open (`open_until` passed) | one probe; success closes, failure re-opens with double the cooldown |
 
 **Request.**
 
@@ -360,6 +387,8 @@ or disable the broken endpoint (see the [runbook](docs/runbook.md#ledgerwebhookb
 | `ledger_webhook_pending_deliveries`, `ledger_webhook_due_deliveries` | gauge | | Postgres, at scrape time |
 | `ledger_webhook_oldest_pending_age_seconds`, `ledger_webhook_delivery_lag_seconds` | gauge | | Postgres, at scrape time |
 | `ledger_webhook_endpoints` | gauge | `enabled` | Postgres, at scrape time |
+| `ledger_webhook_held_deliveries`, `ledger_webhook_open_circuits` | gauge | | Postgres, at scrape time |
+| `ledger_webhook_circuit_transitions_total` | counter | `to` (open, closed) | worker |
 | `ledger_state_scrape_success`, `ledger_state_scrape_duration_seconds` | gauge | | scrape-time collector |
 
 Three details matter for correctness:
@@ -393,6 +422,7 @@ burn rates as in the Google SRE workbook):
 | `LedgerWebhookBacklog` | page | most overdue delivery is more than 2m late, for 5m |
 | `LedgerWebhookReceiverFailing` | ticket | an event undelivered for 30m |
 | `LedgerWebhookFailureRatioHigh` | ticket | over 50% of at least 20 attempts failed in 15m |
+| `LedgerWebhookCircuitOpen` | ticket | an endpoint's circuit breaker open for 15m (deliveries held) |
 | `LedgerWebhookDeliveriesDead` | ticket | deliveries gave up in 30m (not counting disabled endpoints) |
 | `LedgerReconciliationExceptions` | ticket | a reconciliation run ended with exceptions in the last hour |
 
@@ -430,7 +460,10 @@ Configuration (env vars, see `.env.example`): `LEDGER_DATABASE_URL`, `LEDGER_DB_
 `LEDGER_LOG_LEVEL`, and for webhooks `LEDGER_WEBHOOK_MAX_ATTEMPTS`,
 `LEDGER_WEBHOOK_BACKOFF_BASE_SECONDS`, `LEDGER_WEBHOOK_BACKOFF_MAX_SECONDS`,
 `LEDGER_WEBHOOK_TIMEOUT_SECONDS`, `LEDGER_WEBHOOK_LEASE_SECONDS`,
-`LEDGER_WEBHOOK_BATCH_SIZE`, `LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS`,
+`LEDGER_WEBHOOK_BATCH_SIZE`, `LEDGER_WEBHOOK_MAX_PER_ENDPOINT`,
+`LEDGER_WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` (0 turns the breaker off),
+`LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_SECONDS`, `LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_MAX_SECONDS`,
+`LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS`,
 `LEDGER_WEBHOOK_SECRET_GRACE_HOURS` and `LEDGER_WEBHOOK_ALLOW_HTTP` (off by default: only
 `https` URLs), and for reconciliation `LEDGER_RECONCILIATION_MAX_BYTES`,
 `LEDGER_RECONCILIATION_MAX_LINES` and `LEDGER_RECONCILIATION_WINDOW_DAYS`, and for
@@ -446,7 +479,7 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-262 tests, all against real Postgres (the triggers, locks and constraints under test only
+284 tests, all against real Postgres (the triggers, locks and constraints under test only
 exist there):
 
 | Suite | What it proves |
@@ -462,6 +495,7 @@ exist there):
 | `test_signing.py` | Known HMAC vector (checked with `openssl`), tampered body/secret/timestamp rejected, replay window, rotation headers, malformed headers; Hypothesis: round trip holds and any single bit flip fails |
 | `test_webhooks.py` | Outbox atomicity (rolled-back entries emit nothing), fan-out by subscription and enabled flag, event payloads equal API bodies, append-only event log, endpoint API (secret shown once), event log pagination, ping |
 | `test_webhook_worker.py` | Signed headers, backoff schedule, retry then success, dead after max attempts then redelivery, network errors, redirects not followed, `Retry-After`, `410` disables the endpoint, expired lease reclaimed and stale result fenced, **4 competing workers send each of 40 deliveries exactly once**, commit-order delivery |
+| `test_webhook_fairness.py` | Fair share per endpoint, an old backlog cannot starve a new event, due order kept within an endpoint; circuit opens at the threshold and held rows spend no attempts, one half-open probe (**6 competing workers, one probe**), failed probe doubles the cooldown, success closes it, stragglers do not extend it, threshold 0 disables it, `410` on a probe disables the endpoint; reset/URL change/re-enable close it; a worker keeps delivering to a healthy endpoint while another is down; held vs due gauges and transition counters |
 | `test_statement.py` | CSV parsing: aliases, BOM, blank lines, parentheses and thousands separators, currency exponents, every bad line reported, duplicate ids; Hypothesis: amount formatting round trip |
 | `test_matching.py` | Pure matcher: reference vs window, window boundary, mismatches, reversal sharing a reference, period boundary; Hypothesis: derived statements always match fully, and pass 2 equals a brute-force **maximum bipartite matching** |
 | `test_reconciliation.py` | Against Postgres: balances (raw and adjusted), exceptions, normal-side signs, netting entries skipped, append-only runs/items, item shape `CHECK`, webhook payload equals API body, end-to-end Hypothesis property, API upload/list/items/report CSV, idempotent upload, size limit, CLI |
@@ -503,6 +537,24 @@ did not help (454/s with 2, 387/s with 4): the single-process Python receiver an
 are the bottleneck there, so scale out with worker processes. Benchmarking also found that
 the stdlib HTTP server's default listen backlog of 5 stalled 50-request batches on SYN
 retransmits (17 deliveries/s); the reference receiver now uses a backlog of 128.
+
+**One broken receiver** (`scripts/bench_fairness.py`, same VM): the broken endpoint starts
+with 2,000 deliveries 10 minutes overdue while a healthy endpoint gets 200 new events at
+20/s; one worker, batch 50, 1 s attempt timeout. "Refused" is a closed port (fast
+failures); "slow" answers after the timeout, so every attempt costs the full second.
+
+| broken endpoint | worker | healthy p50 | healthy p99 | attempts spent on broken |
+|---|---|---:|---:|---:|
+| refused | no share, no breaker | 380 ms | 3,943 ms | 4,545 |
+| refused | share 10 + breaker 5 | 38 ms | 74 ms | 10 |
+| slow | no share, no breaker | 41,870 ms | 44,426 ms | 2,350 |
+| slow | share 10 + breaker 5 | 39 ms | 1,017 ms | 10 |
+
+Without the share, overdue retries sort ahead of every fresh event; against a slow
+receiver each batch also waits out the timeout, so healthy events queue for 40 s. With
+both on, the remaining 1 s tail is the first batch (and each later probe batch) waiting for
+the slow endpoint's timeout alongside healthy sends; sending without waiting for the whole
+batch would remove it.
 
 **Reconciliation** (`scripts/bench_reconcile.py`, same VM): 10,000 booked bank movements,
 a statement with dates drifting 0-3 days, 60% of references kept, 2% of entries missing at
@@ -550,6 +602,11 @@ alone handles 50,000 lines in 171 ms.
   holds; the backlog is a property of the table. Reading it at scrape time (one query on
   the partial index of pending rows, 2 s statement timeout) stays correct with any number
   of workers, including zero, which is exactly when the backlog alert must fire.
+- **Circuit state on the endpoint row, not in worker memory.** Every worker sees the same
+  breaker, a restart does not forget it, and the probe slot is taken with a conditional
+  `UPDATE` so only one worker probes. Results from attempts already in flight when the
+  circuit opened add to the failure count but do not extend the cooldown, so a burst of
+  stragglers is not mistaken for failed probes.
 - **Upload is multipart, matching is synchronous.** 10k lines reconcile in about a second,
   so a background job queue would add moving parts for no gain at this scale; the size
   and line limits keep a request bounded.
@@ -564,7 +621,7 @@ src/ledger/
   reconciliation/    statement.py (CSV parser), matching.py (pure 3-pass matcher),
                      service.py (snapshot read, persist run + items)
   webhooks/          signing.py (HMAC), service.py (endpoints, outbox), worker.py
-                     (claim/send/record), payloads.py, receiver.py (reference consumer)
+                     (fair claim, circuit breaker, send/record), payloads.py, receiver.py (reference consumer)
   metrics.py         Prometheus metrics, commit-time counters, scrape-time collector
   db.py              engine, sessions, retrying transaction runner
   models.py          SQLAlchemy models
