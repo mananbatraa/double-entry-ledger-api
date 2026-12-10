@@ -10,7 +10,8 @@ concurrent writers, every money-moving request is safe to retry with an
 written by a transactional outbox. A **reconciliation** job matches external bank or
 processor statements (CSV) against the ledger and records every exception.
 
-> Status: core ledger, webhooks and statement reconciliation are done; see
+> Status: core ledger, webhooks, statement reconciliation and Prometheus metrics with
+> tested alert rules are done; see
 > [PROGRESS.md](PROGRESS.md).
 
 ## Highlights
@@ -25,6 +26,7 @@ processor statements (CSV) against the ledger and records every exception.
 | Auditability | Historical balance at any date from postings; `GET /v1/reports/integrity` recomputes every cached balance |
 | Transient conflicts | Serialization failures and deadlocks are retried with jittered backoff; exhaustion maps to `503` |
 | Matching the outside world | Statement CSV reconciliation: reference, then amount + date window (a provably maximum matching), then reference with a different amount; boundary-adjusted opening/closing balance check; append-only runs and items, CSV exception report |
+| Operating it | Prometheus metrics counted only on commit, merged across uvicorn processes; queue state read from Postgres at scrape time; SLO burn-rate and webhook alerts with promtool tests and a runbook; provisioned Grafana dashboard |
 | Notifying other systems | Transactional outbox (event row commits with the entry), `SKIP LOCKED` worker pool, HMAC-SHA256 signatures with secret rotation, exponential backoff, dead-lettering and redelivery |
 
 ## Architecture
@@ -51,6 +53,9 @@ flowchart LR
     stmt([Bank statement CSV]) -->|upload or ledger reconcile| recon[Reconciliation<br/>parse, match, persist]
     recon -->|one snapshot read| pg
     recon -->|reconciliation.completed| outbox
+    prom[Prometheus<br/>rules + alerts] -->|/metrics| api
+    prom -->|:9101/metrics| worker
+    grafana[Grafana] --> prom
 ```
 
 **Data model**
@@ -315,6 +320,91 @@ inputs pass 2 matches exactly as many lines as a brute-force maximum bipartite m
 The first of them found a real bug in the first version (the closest-date pick among
 duplicate references described in pass 1).
 
+## Observability
+
+Prometheus metrics at `GET /metrics` on the API and on `:9101/metrics` of the webhook
+worker, 13 alert rules with promtool unit tests, a [runbook](docs/runbook.md) section per
+alert, and a provisioned Grafana dashboard:
+
+```bash
+docker compose --profile monitoring up -d --build   # + Prometheus :9090, Grafana :3000
+```
+
+![Ledger overview dashboard](docs/grafana-ledger-overview.png)
+
+*Local run: `scripts/bench.py` load (about 100 entries/s) with two subscribed endpoints, one
+of which refuses connections. The worker spends most of its attempts on the failing
+receiver's retries, the due queue grows and the overdue gauge crosses the 2-minute line
+that `LedgerWebhookBacklog` pages on. That is the case the alert exists for: add workers
+or disable the broken endpoint (see the [runbook](docs/runbook.md#ledgerwebhookbacklog)).*
+
+**Metrics** (`src/ledger/metrics.py`):
+
+| Metric | Type | Labels | Source |
+|---|---|---|---|
+| `ledger_http_requests_total` | counter | `method`, `route`, `status` | ASGI middleware |
+| `ledger_http_request_duration_seconds` | histogram | `method`, `route` | ASGI middleware |
+| `ledger_entries_total` | counter | `kind` (posted, reversal) | on commit |
+| `ledger_volume_minor_units_total` | counter | `currency` | on commit (sum of debits) |
+| `ledger_events_total` | counter | `type` | on commit (outbox writes) |
+| `ledger_idempotent_replays_total` | counter | `scope` (ids replaced by `{id}`) | idempotency executor |
+| `ledger_tx_retries_total`, `ledger_tx_retries_exhausted_total` | counter | `sqlstate` | transaction runner |
+| `ledger_reconciliations_total` | counter | `status` | on commit |
+| `ledger_reconciliation_items_total` | counter | `kind` | on commit |
+| `ledger_webhook_attempts_total` | counter | `outcome` (success, http_error, network_error) | worker |
+| `ledger_webhook_deliveries_settled_total` | counter | `status`, `reason` (delivered, attempts_exhausted, gone, endpoint_disabled) | worker |
+| `ledger_webhook_attempt_duration_seconds` | histogram | | worker |
+| `ledger_webhook_stale_results_total` | counter | | worker (fenced results) |
+| `ledger_webhook_worker_last_poll_timestamp_seconds` | gauge | | worker loop |
+| `ledger_webhook_worker_errors_total` | counter | | worker loop |
+| `ledger_webhook_pending_deliveries`, `ledger_webhook_due_deliveries` | gauge | | Postgres, at scrape time |
+| `ledger_webhook_oldest_pending_age_seconds`, `ledger_webhook_delivery_lag_seconds` | gauge | | Postgres, at scrape time |
+| `ledger_webhook_endpoints` | gauge | `enabled` | Postgres, at scrape time |
+| `ledger_state_scrape_success`, `ledger_state_scrape_duration_seconds` | gauge | | scrape-time collector |
+
+Three details matter for correctness:
+
+- **Counted on commit.** A business counter is queued on the SQLAlchemy session and
+  applied in an `after_commit` hook (dropped on rollback). The transaction runner re-runs
+  whole transactions on `40001`/`40P01`, so incrementing inline would count a retried
+  transfer twice and a rejected one once.
+- **Route templates, not paths.** The middleware labels requests with the matched route
+  (`/v1/accounts/{account_id}`), and unknown paths share `route="unmatched"`, so a
+  scanner cannot create a series per URL. Idempotency scopes get the same treatment.
+- **Several worker processes, one view.** `ledger serve --workers N` points
+  `PROMETHEUS_MULTIPROC_DIR` at a fresh directory; each uvicorn process writes its
+  counters there and `/metrics` merges them, so a scrape is not just whichever process
+  answered (a test runs two processes and checks the sum). Queue gauges are read from
+  Postgres by whichever process answers, so rules use `max()`, not `sum()`.
+
+**Alerts** (`deploy/prometheus/rules/ledger.yml`; SLO 99.9% non-5xx, multiwindow
+burn rates as in the Google SRE workbook):
+
+| Alert | Severity | Fires when |
+|---|---|---|
+| `LedgerAPIDown` | page | API target down or missing for 2m |
+| `LedgerAPIErrorBudgetBurnFast` | page | 5xx ratio above 14.4x budget over 1h and 5m |
+| `LedgerAPIErrorBudgetBurnSlow` | ticket | above 6x budget over 6h and 30m, for 15m |
+| `LedgerAPIHighLatency` | ticket | p99 of a POST route above 1s for 10m |
+| `LedgerTransactionContention` | ticket | any transaction exhausted its conflict retries in 10m |
+| `LedgerStateScrapeFailing` | ticket | the scrape-time queue queries fail for 5m |
+| `LedgerWebhookWorkerDown` | page | worker target down or missing for 2m |
+| `LedgerWebhookWorkerStalled` | page | worker up but no completed poll for 2m |
+| `LedgerWebhookBacklog` | page | most overdue delivery is more than 2m late, for 5m |
+| `LedgerWebhookReceiverFailing` | ticket | an event undelivered for 30m |
+| `LedgerWebhookFailureRatioHigh` | ticket | over 50% of at least 20 attempts failed in 15m |
+| `LedgerWebhookDeliveriesDead` | ticket | deliveries gave up in 30m (not counting disabled endpoints) |
+| `LedgerReconciliationExceptions` | ticket | a reconciliation run ended with exceptions in the last hour |
+
+Each alert has a firing case and, where a threshold matters, a near-miss case in
+`deploy/prometheus/tests/ledger.test.yml` (`promtool test rules`, run in CI). Hand-written
+promtool series can hide a typo in a metric or label name, so `tests/test_observability.py`
+also checks every selector, label matcher and `by (...)` label in the rules and the
+dashboard against the metrics the code actually exports, and that each alert has a test,
+a runbook section and a row here. CI's compose job starts Prometheus and Grafana, waits
+for both targets to be up, checks that all rules loaded and that every dashboard query
+evaluates on the live stack (`scripts/monitoring-check.sh`).
+
 ## Running it
 
 ```bash
@@ -343,7 +433,10 @@ Configuration (env vars, see `.env.example`): `LEDGER_DATABASE_URL`, `LEDGER_DB_
 `LEDGER_WEBHOOK_BATCH_SIZE`, `LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS`,
 `LEDGER_WEBHOOK_SECRET_GRACE_HOURS` and `LEDGER_WEBHOOK_ALLOW_HTTP` (off by default: only
 `https` URLs), and for reconciliation `LEDGER_RECONCILIATION_MAX_BYTES`,
-`LEDGER_RECONCILIATION_MAX_LINES` and `LEDGER_RECONCILIATION_WINDOW_DAYS`. `ledger purge-idempotency-keys` removes keys past the TTL (run it from cron).
+`LEDGER_RECONCILIATION_MAX_LINES` and `LEDGER_RECONCILIATION_WINDOW_DAYS`, and for
+metrics `LEDGER_METRICS_ENABLED` (default on) and `LEDGER_WEBHOOK_WORKER_METRICS_PORT`
+(default 9101, 0 turns it off); `PROMETHEUS_MULTIPROC_DIR` overrides the directory
+`ledger serve --workers N` uses for per-process metric files. `ledger purge-idempotency-keys` removes keys past the TTL (run it from cron).
 
 ## Tests
 
@@ -353,7 +446,7 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-195 tests, all against real Postgres (the triggers, locks and constraints under test only
+262 tests, all against real Postgres (the triggers, locks and constraints under test only
 exist there):
 
 | Suite | What it proves |
@@ -372,6 +465,8 @@ exist there):
 | `test_statement.py` | CSV parsing: aliases, BOM, blank lines, parentheses and thousands separators, currency exponents, every bad line reported, duplicate ids; Hypothesis: amount formatting round trip |
 | `test_matching.py` | Pure matcher: reference vs window, window boundary, mismatches, reversal sharing a reference, period boundary; Hypothesis: derived statements always match fully, and pass 2 equals a brute-force **maximum bipartite matching** |
 | `test_reconciliation.py` | Against Postgres: balances (raw and adjusted), exceptions, normal-side signs, netting entries skipped, append-only runs/items, item shape `CHECK`, webhook payload equals API body, end-to-end Hypothesis property, API upload/list/items/report CSV, idempotent upload, size limit, CLI |
+| `test_metrics.py` | Counters apply only after commit (none on rollback, once for a retried transaction), retry/exhaustion counters, entries and volume, route-template labels, `unmatched` and 500 counting, replay scope without ids, queue gauges from Postgres, scrape survives a dead database, every worker outcome, reconciliation counters, **two processes merged into one scrape** |
+| `test_observability.py` | Every metric and label used by an alert, recording rule or dashboard panel is exported; every alert has a firing promtool test, a runbook section and a README row; the dashboard JSON matches its generator; every metric is documented |
 | `test_webhook_e2e.py` | Real HTTP: API, outbox, worker and the reference receiver; a 503 retry, idempotent replay emits nothing, dedupe on redelivery, wrong secret gets 401 and stays queued |
 
 The double-spend test earned its keep: the first version of `transfer()` read both accounts
@@ -451,6 +546,10 @@ alone handles 50,000 lines in 171 ms.
   bank fee or a short payment needs a human (or a rules engine) to decide which account
   absorbs it, and that decision should be an ordinary, reviewable journal entry. Runs are
   immutable audit records of what was compared and found.
+- **Queue gauges from Postgres, not from the worker.** The worker only knows the batch it
+  holds; the backlog is a property of the table. Reading it at scrape time (one query on
+  the partial index of pending rows, 2 s statement timeout) stays correct with any number
+  of workers, including zero, which is exactly when the backlog alert must fire.
 - **Upload is multipart, matching is synchronous.** 10k lines reconcile in about a second,
   so a background job queue would add moving parts for no gain at this scale; the size
   and line limits keep a request bounded.
@@ -466,10 +565,14 @@ src/ledger/
                      service.py (snapshot read, persist run + items)
   webhooks/          signing.py (HMAC), service.py (endpoints, outbox), worker.py
                      (claim/send/record), payloads.py, receiver.py (reference consumer)
+  metrics.py         Prometheus metrics, commit-time counters, scrape-time collector
   db.py              engine, sessions, retrying transaction runner
   models.py          SQLAlchemy models
   api/               FastAPI app, routes, schemas, problem+json errors
   cli.py             ledger serve | migrate | verify | purge-idempotency-keys | webhooks-worker | reconcile
 migrations/          Alembic (schema + triggers)
-scripts/             smoke.sh, bench.py, bench_webhooks.py, bench_reconcile.py
+deploy/prometheus/   prometheus.yml, rules/ledger.yml, tests/ledger.test.yml (promtool)
+deploy/grafana/      provisioning + generated dashboard (scripts/gen_dashboard.py)
+docs/runbook.md      one section per alert
+scripts/             smoke.sh, monitoring-check.sh, gen_dashboard.py, bench*.py
 ```
