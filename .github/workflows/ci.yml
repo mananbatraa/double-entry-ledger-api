@@ -65,7 +65,8 @@ jobs:
       - run: docker compose exec -T api ledger verify
       - name: monitoring profile (Prometheus targets, rules, dashboard queries, Grafana)
         run: |
-          docker compose --profile monitoring up -d prometheus grafana
+          # --no-deps: re-running migrate would recreate the api and reset its counters.
+          docker compose --profile monitoring up -d --no-deps prometheus grafana
           ./scripts/monitoring-check.sh
       - if: failure()
         run: docker compose --profile monitoring logs
