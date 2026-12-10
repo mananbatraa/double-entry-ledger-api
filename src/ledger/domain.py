@@ -56,7 +56,38 @@ class EventType(enum.StrEnum):
     ACCOUNT_CREATED = "account.created"
     ENTRY_POSTED = "entry.posted"
     ENTRY_REVERSED = "entry.reversed"
+    RECONCILIATION_COMPLETED = "reconciliation.completed"
     PING = "ping"
+
+
+class ReconciliationStatus(enum.StrEnum):
+    RECONCILED = "reconciled"  # every line matched and the stated balances agree
+    EXCEPTIONS = "exceptions"  # something needs a human: see the run's items
+
+
+class ReconciliationItemKind(enum.StrEnum):
+    MATCHED = "matched"
+    AMOUNT_MISMATCH = "amount_mismatch"  # same reference, different amount
+    STATEMENT_ONLY = "statement_only"  # on the statement, missing from the ledger
+    LEDGER_ONLY = "ledger_only"  # in the ledger for the period, missing from the statement
+
+
+class MatchMethod(enum.StrEnum):
+    REFERENCE = "reference"  # statement reference == entry external_ref
+    AMOUNT_DATE = "amount_date"  # same amount, dates within the window
+
+
+#: ISO 4217 minor-unit exponents that differ from the usual 2.
+_EXPONENTS = {
+    **dict.fromkeys(("BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW"), 0),
+    **dict.fromkeys(("PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF"), 0),
+    **dict.fromkeys(("BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"), 3),
+}
+
+
+def minor_unit_exponent(currency: str) -> int:
+    """Digits after the decimal point in ``currency`` (2 for USD, 0 for JPY, 3 for KWD)."""
+    return _EXPONENTS.get(validate_currency(currency), 2)
 
 
 @dataclass(frozen=True, slots=True)
