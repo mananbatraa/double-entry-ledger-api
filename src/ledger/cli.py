@@ -1,4 +1,5 @@
-"""``ledger`` command: serve the API, run migrations, verify integrity, purge old keys."""
+"""``ledger`` command: serve the API, run migrations, verify integrity, purge old keys,
+run the webhook delivery worker."""
 
 from __future__ import annotations
 
@@ -91,6 +92,33 @@ def cmd_purge(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_webhooks_worker(args: argparse.Namespace) -> int:
+    import logging
+    import signal
+    import threading
+
+    from ledger.webhooks.worker import Worker, make_client
+
+    settings = get_settings()
+    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # the worker logs each attempt itself
+    db = Database(settings)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    with make_client(settings) as client:
+        worker = Worker(db, settings, client)
+        try:
+            if args.once:
+                print(f"processed {len(worker.run_once())} delivery attempt(s)")
+            else:
+                worker.run_forever(stop)
+        finally:
+            worker.close()
+            db.dispose()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ledger", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -111,6 +139,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("purge-idempotency-keys", help="delete expired idempotency keys")
     p.add_argument("--hours", type=int, default=None)
     p.set_defaults(fn=cmd_purge)
+
+    p = sub.add_parser("webhooks-worker", help="send queued webhook deliveries")
+    p.add_argument("--once", action="store_true", help="process one batch and exit")
+    p.set_defaults(fn=cmd_webhooks_worker)
 
     args = parser.parse_args(argv)
     code: int = args.fn(args)
