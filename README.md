@@ -7,9 +7,10 @@ fintech's money core has to be built. Every movement of money is a journal entry
 debits equal its credits, postings are append-only, balances stay correct under
 concurrent writers, every money-moving request is safe to retry with an
 **idempotency key**, and every change is announced through **signed, retried webhooks**
-written by a transactional outbox.
+written by a transactional outbox. A **reconciliation** job matches external bank or
+processor statements (CSV) against the ledger and records every exception.
 
-> Status: core ledger and webhooks are done. Statement reconciliation is next; see
+> Status: core ledger, webhooks and statement reconciliation are done; see
 > [PROGRESS.md](PROGRESS.md).
 
 ## Highlights
@@ -23,6 +24,7 @@ written by a transactional outbox.
 | Currency safety | Integer minor units only; composite FK `(account_id, currency)` makes a posting in the wrong currency impossible |
 | Auditability | Historical balance at any date from postings; `GET /v1/reports/integrity` recomputes every cached balance |
 | Transient conflicts | Serialization failures and deadlocks are retried with jittered backoff; exhaustion maps to `503` |
+| Matching the outside world | Statement CSV reconciliation: reference, then amount + date window (a provably maximum matching), then reference with a different amount; boundary-adjusted opening/closing balance check; append-only runs and items, CSV exception report |
 | Notifying other systems | Transactional outbox (event row commits with the entry), `SKIP LOCKED` worker pool, HMAC-SHA256 signatures with secret rotation, exponential backoff, dead-lettering and redelivery |
 
 ## Architecture
@@ -46,6 +48,9 @@ flowchart LR
     outbox --- pg
     worker[webhooks-worker xN<br/>FOR UPDATE SKIP LOCKED] -->|claim with lease| outbox
     worker -->|POST + Ledger-Signature| rx([Receivers])
+    stmt([Bank statement CSV]) -->|upload or ledger reconcile| recon[Reconciliation<br/>parse, match, persist]
+    recon -->|one snapshot read| pg
+    recon -->|reconciliation.completed| outbox
 ```
 
 **Data model**
@@ -135,6 +140,11 @@ sequenceDiagram
 | `GET` | `/v1/webhook-deliveries/{id}` | one delivery with its full attempt log |
 | `POST` | `/v1/webhook-deliveries/{id}/redeliver` | send again with a fresh attempt budget |
 | `GET` | `/v1/events`, `/v1/events/{id}` | the complete event log in commit order, for backfill |
+| `POST` | `/v1/accounts/{id}/reconciliations` | multipart `statement` CSV + optional `date_window_days`, `period_start`, `period_end`, `opening_balance`, `closing_balance`; `Idempotency-Key` optional |
+| `GET` | `/v1/accounts/{id}/reconciliations` | the account's runs, newest first |
+| `GET` | `/v1/reconciliations/{id}` | run summary: counts, totals, raw and boundary-adjusted balances, `status` |
+| `GET` | `/v1/reconciliations/{id}/items?kind=` | matched pairs and exceptions, filter by kind (repeatable) |
+| `GET` | `/v1/reconciliations/{id}/report.csv?exceptions_only=` | every item as CSV for a spreadsheet |
 | `GET` | `/healthz`, `/readyz` | liveness, DB readiness |
 
 Interactive docs at `/docs`. Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)
@@ -169,7 +179,8 @@ curl -s localhost:8000/v1/entries -H 'content-type: application/json' \
 
 ## Webhooks
 
-Event types: `account.created`, `entry.posted`, `entry.reversed` (plus `ping` on request).
+Event types: `account.created`, `entry.posted`, `entry.reversed`,
+`reconciliation.completed` (plus `ping` on request).
 An endpoint with an empty `event_types` list gets all of them.
 
 **Outbox.** `post_entry()` and `create_account()` insert the event, and one delivery row per
@@ -231,12 +242,86 @@ def verify(secret: str, header: str, raw_body: bytes, tolerance: int = 300) -> N
 `src/ledger/webhooks/receiver.py` is a runnable reference receiver (signature check,
 dedupe by event id), used by the compose stack and the end-to-end test.
 
+## Reconciliation
+
+A bank (or card processor, or PSP) sends a statement for an account; the ledger has its own
+view of the same money. `POST /v1/accounts/{id}/reconciliations` (or
+`ledger reconcile statement.csv --account assets:bank:operating`) compares them and stores
+the result.
+
+```csv
+date,amount,reference,description
+2026-12-02,25.00,dep-1,Customer deposit
+2026-12-04,-12.00,,Card payout
+2026-12-09,-3.00,fee-dec,Monthly fee
+```
+
+**Statement format.** Header row required. `date` (ISO), and exactly one of `amount`
+(decimal in major units; `-`, `(12.34)` and `1,234.56` accepted; more decimals than the
+currency has is an error, never rounded) or `amount_minor` (integer). Optional
+`reference`, `description`, `id` (duplicates rejected). Aliases such as `posted_date`,
+`memo`, `transaction_id` work too. A positive amount raises the account's balance in its
+normal direction, which is how a statement for that account reads (a deposit on a bank
+asset, a top-up on a wallet liability). Every invalid line is reported at once with its
+line number. Amount exponents follow ISO 4217 (JPY 0, KWD 3).
+
+**Ledger side.** Each journal entry's *net* effect on the account, dated by its
+`effective_date`, read together with the opening balance in **one SQL statement**, so the
+run sees one consistent snapshot even while entries are being posted.
+
+**Matching**, strongest evidence first:
+
+```mermaid
+flowchart TD
+    s[statement lines + ledger entries] --> p1{"same reference + amount,<br/>no more entries than lines?"}
+    p1 -->|yes| m1[matched by reference<br/>dates may differ]
+    p1 -->|no or ambiguous| p2{"same amount,<br/>dates within window?"}
+    p2 -->|yes, earliest entry in window| m2[matched by amount_date]
+    p2 -->|no| p3{"reference names an entry<br/>with another amount?"}
+    p3 -->|yes| mm[amount_mismatch]
+    p3 -->|no| so[statement_only]
+    s -.->|entries in the period left over| lo[ledger_only]
+```
+
+1. **Reference + amount** where it leaves no choice. If the same reference and amount were
+   booked twice but the statement shows them once, picking one by "closest date" can
+   steal the entry another line needs, so ambiguous groups wait for pass 2.
+2. **Amount within a date window** (default 3 days). Per amount, lines and entries are
+   sorted by date and each line takes the *earliest* entry still inside its window. Because
+   every window has the same width this greedy is a maximum matching. A line whose
+   reference names entries of other amounts skips this pass, so a short-paid invoice is not
+   absorbed by an unrelated entry that happens to have its amount.
+3. **Reference with a different amount** becomes an `amount_mismatch` with the difference.
+
+Leftovers are `statement_only` (bank fees, chargebacks, money the ledger never booked) or
+`ledger_only` (entries dated in the period that the bank never showed: outstanding
+cheques, failed payouts). Entries just outside the period are loaded so drift across the
+boundary still matches, but are not reported if unmatched: they belong to the next
+statement.
+
+**Balances.** `ledger_opening_balance`/`ledger_closing_balance` are the ledger's own
+figures at the period's edges. An entry booked on the 30th that the bank clears on the 1st
+of the next statement sits on different sides of the boundary, so the run also stores
+**adjusted** balances that move boundary-crossing matches to the statement's side, and
+compares those with the `opening_balance`/`closing_balance` printed on the statement. A
+run is `reconciled` only if every line matched *and* the stated balances agree; otherwise
+`exceptions`. Runs and items are append-only (triggers, like the journal); re-checking a
+statement creates a new run.
+
+Two property tests pin the algorithm: a statement generated from any ledger (dates shifted
+within the window, references randomly dropped, lines shuffled) always matches
+completely, end to end through Postgres including the stated balances; and on random
+inputs pass 2 matches exactly as many lines as a brute-force maximum bipartite matching.
+The first of them found a real bug in the first version (the closest-date pick among
+duplicate references described in pass 1).
+
 ## Running it
 
 ```bash
 docker compose up --build          # Postgres, migrations, API on :8000, webhook worker,
                                    # reference receiver on :9000
 ./scripts/smoke.sh                 # end-to-end check incl. a signed webhook (after a 503 retry)
+                                   # and a statement reconciliation
 docker compose exec api ledger verify
 ```
 
@@ -257,7 +342,8 @@ Configuration (env vars, see `.env.example`): `LEDGER_DATABASE_URL`, `LEDGER_DB_
 `LEDGER_WEBHOOK_TIMEOUT_SECONDS`, `LEDGER_WEBHOOK_LEASE_SECONDS`,
 `LEDGER_WEBHOOK_BATCH_SIZE`, `LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS`,
 `LEDGER_WEBHOOK_SECRET_GRACE_HOURS` and `LEDGER_WEBHOOK_ALLOW_HTTP` (off by default: only
-`https` URLs). `ledger purge-idempotency-keys` removes keys past the TTL (run it from cron).
+`https` URLs), and for reconciliation `LEDGER_RECONCILIATION_MAX_BYTES`,
+`LEDGER_RECONCILIATION_MAX_LINES` and `LEDGER_RECONCILIATION_WINDOW_DAYS`. `ledger purge-idempotency-keys` removes keys past the TTL (run it from cron).
 
 ## Tests
 
@@ -267,7 +353,7 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-135 tests, all against real Postgres (the triggers, locks and constraints under test only
+195 tests, all against real Postgres (the triggers, locks and constraints under test only
 exist there):
 
 | Suite | What it proves |
@@ -279,10 +365,13 @@ exist there):
 | `test_db_guards.py` | Raw SQL cannot update/delete journal rows, insert an unbalanced entry, post in the wrong currency or overdraw |
 | `test_api.py`, `test_ledger_service.py` | Routes, status codes, problem+json, pagination, reversals, `as_of` balances |
 | `test_migrations.py` | Upgrade/downgrade round trip; ORM models match the migrated schema (autogenerate diff is empty) |
-| `test_infra.py` | Retry on `40001`/`40P01`, 503 on exhausted retries, CLI `verify`/`purge`/`migrate` |
+| `test_infra.py` | Retry on `40001`/`40P01`, 503 on exhausted retries, CLI `verify`/`purge`/`migrate`/`reconcile` |
 | `test_signing.py` | Known HMAC vector (checked with `openssl`), tampered body/secret/timestamp rejected, replay window, rotation headers, malformed headers; Hypothesis: round trip holds and any single bit flip fails |
 | `test_webhooks.py` | Outbox atomicity (rolled-back entries emit nothing), fan-out by subscription and enabled flag, event payloads equal API bodies, append-only event log, endpoint API (secret shown once), event log pagination, ping |
 | `test_webhook_worker.py` | Signed headers, backoff schedule, retry then success, dead after max attempts then redelivery, network errors, redirects not followed, `Retry-After`, `410` disables the endpoint, expired lease reclaimed and stale result fenced, **4 competing workers send each of 40 deliveries exactly once**, commit-order delivery |
+| `test_statement.py` | CSV parsing: aliases, BOM, blank lines, parentheses and thousands separators, currency exponents, every bad line reported, duplicate ids; Hypothesis: amount formatting round trip |
+| `test_matching.py` | Pure matcher: reference vs window, window boundary, mismatches, reversal sharing a reference, period boundary; Hypothesis: derived statements always match fully, and pass 2 equals a brute-force **maximum bipartite matching** |
+| `test_reconciliation.py` | Against Postgres: balances (raw and adjusted), exceptions, normal-side signs, netting entries skipped, append-only runs/items, item shape `CHECK`, webhook payload equals API body, end-to-end Hypothesis property, API upload/list/items/report CSV, idempotent upload, size limit, CLI |
 | `test_webhook_e2e.py` | Real HTTP: API, outbox, worker and the reference receiver; a 503 retry, idempotent replay emits nothing, dedupe on redelivery, wrong secret gets 401 and stays queued |
 
 The double-spend test earned its keep: the first version of `transfer()` read both accounts
@@ -320,6 +409,13 @@ are the bottleneck there, so scale out with worker processes. Benchmarking also 
 the stdlib HTTP server's default listen backlog of 5 stalled 50-request batches on SYN
 retransmits (17 deliveries/s); the reference receiver now uses a backlog of 128.
 
+**Reconciliation** (`scripts/bench_reconcile.py`, same VM): 10,000 booked bank movements,
+a statement with dates drifting 0-3 days, 60% of references kept, 2% of entries missing at
+the bank and 1% bank-only fees. The upload (parse, snapshot query, match, insert 10k items,
+emit the webhook) takes **1.2 s** (8,400 lines/s) and finds exactly the planted
+exceptions: 9,804 matched, 99 statement-only fees, 196 ledger-only. The pure matcher
+alone handles 50,000 lines in 171 ms.
+
 ## Design decisions
 
 - **Row locks over `SERIALIZABLE`.** Each entry touches a handful of known rows, so
@@ -351,6 +447,13 @@ retransmits (17 deliveries/s); the reference receiver now uses a backlog of 128.
   makes the replay window enforceable, and multiple `v1` values allow zero-downtime
   secret rotation. Secrets are stored in plaintext because HMAC needs them; in production
   they would be encrypted at rest with a KMS key.
+- **Reconciliation reports, it does not fix.** A run never posts adjusting entries: a
+  bank fee or a short payment needs a human (or a rules engine) to decide which account
+  absorbs it, and that decision should be an ordinary, reviewable journal entry. Runs are
+  immutable audit records of what was compared and found.
+- **Upload is multipart, matching is synchronous.** 10k lines reconcile in about a second,
+  so a background job queue would add moving parts for no gain at this scale; the size
+  and line limits keep a request bounded.
 
 ## Project layout
 
@@ -359,12 +462,14 @@ src/ledger/
   domain.py          pure double-entry rules (property-tested)
   services/ledger.py accounts, entries, transfers, reversals, reports
   idempotency.py     exactly-once execution of keyed requests
+  reconciliation/    statement.py (CSV parser), matching.py (pure 3-pass matcher),
+                     service.py (snapshot read, persist run + items)
   webhooks/          signing.py (HMAC), service.py (endpoints, outbox), worker.py
                      (claim/send/record), payloads.py, receiver.py (reference consumer)
   db.py              engine, sessions, retrying transaction runner
   models.py          SQLAlchemy models
   api/               FastAPI app, routes, schemas, problem+json errors
-  cli.py             ledger serve | migrate | verify | purge-idempotency-keys | webhooks-worker
+  cli.py             ledger serve | migrate | verify | purge-idempotency-keys | webhooks-worker | reconcile
 migrations/          Alembic (schema + triggers)
-scripts/             smoke.sh, bench.py, bench_webhooks.py
+scripts/             smoke.sh, bench.py, bench_webhooks.py, bench_reconcile.py
 ```

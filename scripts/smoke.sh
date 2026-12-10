@@ -47,4 +47,19 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [ "$got" = 1 ] || fail "webhook for transfer $first not received: $(curl -fsS "$RECEIVER/received")"
+# Reconciliation: a bank statement for the cash account matches the deposit; an extra
+# bank fee shows up as an exception and is listed in the CSV report.
+today=$(date -u +%F)
+stmt=$(mktemp)
+printf 'date,amount,reference,description\n%s,100.00,,deposit\n' "$today" >"$stmt"
+recon=$(curl -fsS -X POST "$API/v1/accounts/$cash/reconciliations" \
+  -F "statement=@$stmt;type=text/csv" -F closing_balance=10000)
+[ "$(echo "$recon" | field "['status']")" = reconciled ] || fail "reconciliation: $recon"
+printf '%s,-2.50,,bank fee\n' "$today" >>"$stmt"
+recon=$(curl -fsS -X POST "$API/v1/accounts/$cash/reconciliations" -F "statement=@$stmt;type=text/csv")
+[ "$(echo "$recon" | field "['statement_only']")" = 1 ] || fail "reconciliation exception: $recon"
+rid=$(echo "$recon" | field "['id']")
+curl -fsS "$API/v1/reconciliations/$rid/report.csv?exceptions_only=true" | grep -q 'statement_only' \
+  || fail "reconciliation report"
+rm -f "$stmt"
 echo "smoke OK"

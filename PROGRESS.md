@@ -39,16 +39,35 @@ Handoff notes between build runs (slot Dec 9-10 2026).
   batches (now 128).
 - Benchmarks: outbox costs ~3% API throughput; one worker ~466 deliveries/s.
 
-## Test status
-- 135 tests passing locally (`uv run pytest`, ~12 s), ruff + format + mypy strict clean.
-- Smoke script passed locally against API + worker + receiver processes (Docker image
-  builds cannot download packages in the sandbox; CI runs the compose smoke).
+### Run 3 (Dec 9, 10:40 PM)
+- Statement reconciliation (`ledger.reconciliation`):
+  - `statement.py`: CSV parser (header aliases, BOM, `amount` decimal or `amount_minor`,
+    parentheses/thousands separators, ISO 4217 exponents, no silent rounding, duplicate ids,
+    all bad lines reported with line numbers).
+  - `matching.py`: pure 3-pass matcher (reference+amount where unambiguous; amount within
+    date window, earliest-in-window greedy = maximum matching; reference with another
+    amount = `amount_mismatch`). Leftovers: `statement_only`, `ledger_only` (in period only).
+  - `service.py`: opening balance + per-entry net amounts in one SQL statement (one
+    snapshot), boundary-adjusted opening/closing balances, status reconciled/exceptions,
+    persists run + items, emits `reconciliation.completed`.
+- Migration 0003: `reconciliation_runs`, `reconciliation_items` (append-only triggers,
+  item-shape CHECK).
+- API: upload (multipart, optional Idempotency-Key, size/line limits), list runs, get run,
+  items with kind filter + cursor, `report.csv`. CLI `ledger reconcile` (exit 0/2).
+- Smoke script reconciles the cash account (clean, then with a bank fee + CSV report).
+- `scripts/bench_reconcile.py`: 10k-line statement reconciles in 1.2 s through the API;
+  pure matcher 50k lines in 171 ms.
+- Bug found by the new Hypothesis property: picking the closest-date entry among duplicate
+  references stole an entry that a reference-less line needed. Ambiguous groups now wait
+  for the date pass (regression test added).
 
-## Next steps
-1. Reconciliation: upload statement CSV for an account, match by external_ref then
-   amount+date window, persist run + items (matched / statement-only / ledger-only /
-   amount mismatch), API + CLI, tests incl. property test that a statement generated from
-   the ledger fully matches.
-   Emit a `reconciliation.completed` webhook.
-2. Prometheus metrics (deliveries by status, queue age, API latency) if time; final
-   README polish.
+## Test status
+- 195 tests passing locally (`uv run pytest`, ~17 s), ruff + format + mypy strict clean.
+- Smoke script passed locally against API + worker + receiver processes (CI runs the
+  compose smoke).
+
+## Next steps (Dec 10 runs; the 10:40 PM run is the final polish)
+1. Prometheus metrics (API latency, webhook deliveries by
+   status and queue age, reconciliation exceptions) + alert rules; final README polish.
+2. Maybe: reconciliation "resolve" workflow (link an adjusting entry to an exception) as a
+   separate append-only table.
