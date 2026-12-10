@@ -3,6 +3,7 @@
 set -euo pipefail
 API="${API:-http://localhost:8000}"
 RECEIVER="${RECEIVER:-http://localhost:9000}"
+WORKER_METRICS="${WORKER_METRICS:-http://localhost:9101/metrics}"
 # URL the *worker* uses to reach the receiver (inside the compose network by default).
 RECEIVER_HOOK_URL="${RECEIVER_HOOK_URL:-http://webhook-receiver:9000/hook}"
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
@@ -62,4 +63,16 @@ rid=$(echo "$recon" | field "['id']")
 curl -fsS "$API/v1/reconciliations/$rid/report.csv?exceptions_only=true" | grep -q 'statement_only' \
   || fail "reconciliation report"
 rm -f "$stmt"
+# Metrics: the API reports what it just did (merged across its worker processes) and the
+# queue state it reads from Postgres; the worker reports its delivery attempts.
+metrics=$(curl -fsS "$API/metrics")
+has() { grep -Eq "$1" <<<"$metrics" || fail "metric missing: $1"; }
+has '^ledger_http_requests_total\{.*route="/v1/transfers".*status="201"\} [1-9]'
+has '^ledger_entries_total\{kind="posted"\} [1-9]'
+has '^ledger_idempotent_replays_total\{scope="POST /v1/transfers"\} [1-9]'
+has '^ledger_reconciliations_total\{status="exceptions"\} [1-9]'
+has '^ledger_state_scrape_success 1'
+has '^ledger_webhook_pending_deliveries '
+curl -fsS "$WORKER_METRICS" | grep -Eq '^ledger_webhook_attempts_total\{outcome="success"\} [1-9]' \
+  || fail "worker metrics: no successful attempts"
 echo "smoke OK"

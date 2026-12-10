@@ -45,6 +45,17 @@ jobs:
       - name: pytest (unit, API, DB guards, concurrency, property-based)
         run: uv run pytest --cov=ledger --cov-report=term-missing --hypothesis-show-statistics
 
+  rules:
+    name: alert rules (promtool)
+    runs-on: ubuntu-latest
+    env:
+      PROMTOOL: docker run --rm -v ${{ github.workspace }}/deploy/prometheus:/p -w /p --entrypoint promtool prom/prometheus:v3.5.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: $PROMTOOL check config --syntax-only prometheus.yml
+      - run: $PROMTOOL check rules rules/ledger.yml
+      - run: cd deploy/prometheus/tests && docker run --rm -v "$PWD/..:/p" -w /p/tests --entrypoint promtool prom/prometheus:v3.5.0 test rules ledger.test.yml
+
   compose-smoke:
     runs-on: ubuntu-latest
     steps:
@@ -52,7 +63,12 @@ jobs:
       - run: docker compose up -d --build --wait api webhook-worker webhook-receiver
       - run: ./scripts/smoke.sh
       - run: docker compose exec -T api ledger verify
+      - name: monitoring profile (Prometheus targets, rules, dashboard queries, Grafana)
+        run: |
+          docker compose --profile monitoring up -d prometheus grafana
+          sleep 25  # two scrape intervals so rate() has samples
+          ./scripts/monitoring-check.sh
       - if: failure()
-        run: docker compose logs
+        run: docker compose --profile monitoring logs
       - if: always()
-        run: docker compose down -v
+        run: docker compose --profile monitoring down -v
