@@ -21,6 +21,14 @@ for _ in $(seq 1 60); do
 done
 [ "$up" = 2 ] || fail "scrape targets not up: $(curl -fsS "$PROM/api/v1/targets")"
 echo "targets up: ledger-api, ledger-webhook-worker"
+# rate() needs two samples inside its window: wait for three scrapes of each target.
+for _ in $(seq 1 30); do
+  scrapes=$(query 'min(count_over_time(up{job=~"ledger-api|ledger-webhook-worker"}[5m]))' \
+    | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print(int(float(r[0]["value"][1])) if r else 0)')
+  [ "$scrapes" -ge 3 ] && break
+  sleep 2
+done
+[ "$scrapes" -ge 3 ] || fail "targets scraped only $scrapes time(s)"
 
 expected=$(python3 -c "import yaml; d=yaml.safe_load(open('$ROOT/deploy/prometheus/rules/ledger.yml')); print(sum(len(g['rules']) for g in d['groups']))" 2>/dev/null \
   || grep -cE '^\s+- (alert|record):' "$ROOT/deploy/prometheus/rules/ledger.yml")

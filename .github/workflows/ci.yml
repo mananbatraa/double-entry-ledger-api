@@ -66,7 +66,6 @@ jobs:
       - name: monitoring profile (Prometheus targets, rules, dashboard queries, Grafana)
         run: |
           docker compose --profile monitoring up -d prometheus grafana
-          sleep 25  # two scrape intervals so rate() has samples
           ./scripts/monitoring-check.sh
       - if: failure()
         run: docker compose --profile monitoring logs
