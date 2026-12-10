@@ -29,7 +29,15 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from ledger.domain import AccountType, DeliveryStatus, Direction, signed_balance
+from ledger.domain import (
+    AccountType,
+    DeliveryStatus,
+    Direction,
+    MatchMethod,
+    ReconciliationItemKind,
+    ReconciliationStatus,
+    signed_balance,
+)
 
 
 class Base(DeclarativeBase):
@@ -242,3 +250,94 @@ class WebhookAttempt(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+# --------------------------------------------------------------------------- reconciliation
+
+
+class ReconciliationRun(Base):
+    """One statement checked against one account. Append-only: a re-check is a new run."""
+
+    __tablename__ = "reconciliation_runs"
+    __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012
+    __table_args__ = (
+        CheckConstraint("period_start <= period_end", name="ck_reconciliation_runs_period"),
+        CheckConstraint("date_window_days >= 0", name="ck_reconciliation_runs_window"),
+        Index("ix_reconciliation_runs_account_seq", "account_id", "seq"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(always=True), unique=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("accounts.id"))
+    currency: Mapped[str] = mapped_column(String(3))
+    status: Mapped[ReconciliationStatus] = mapped_column(
+        _enum(ReconciliationStatus, "reconciliation_status")
+    )
+    statement_sha256: Mapped[str] = mapped_column(String(64))
+    statement_filename: Mapped[str | None] = mapped_column(String(255))
+    period_start: Mapped[dt.date] = mapped_column(Date)
+    period_end: Mapped[dt.date] = mapped_column(Date)
+    date_window_days: Mapped[int] = mapped_column(Integer)
+    statement_lines: Mapped[int] = mapped_column(Integer)
+    matched: Mapped[int] = mapped_column(Integer)
+    amount_mismatches: Mapped[int] = mapped_column(Integer)
+    statement_only: Mapped[int] = mapped_column(Integer)
+    ledger_only: Mapped[int] = mapped_column(Integer)
+    statement_total: Mapped[int] = mapped_column(BigInteger)
+    ledger_total: Mapped[int] = mapped_column(BigInteger)
+    ledger_opening_balance: Mapped[int] = mapped_column(BigInteger)
+    ledger_closing_balance: Mapped[int] = mapped_column(BigInteger)
+    #: The ledger balances moved to the statement's dates: entries that matched a statement
+    #: line across the period boundary are counted on the statement's side of it.
+    adjusted_opening_balance: Mapped[int] = mapped_column(BigInteger)
+    adjusted_closing_balance: Mapped[int] = mapped_column(BigInteger)
+    statement_opening_balance: Mapped[int | None] = mapped_column(BigInteger)
+    statement_closing_balance: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ReconciliationItem(Base):
+    __tablename__ = "reconciliation_items"
+    __table_args__ = (
+        UniqueConstraint("run_id", "position", name="uq_reconciliation_items_run_position"),
+        # Each kind carries exactly the sides it describes.
+        CheckConstraint(
+            "CASE kind "
+            "WHEN 'statement_only' THEN statement_line IS NOT NULL AND entry_id IS NULL "
+            "WHEN 'ledger_only' THEN statement_line IS NULL AND entry_id IS NOT NULL "
+            "ELSE statement_line IS NOT NULL AND entry_id IS NOT NULL AND method IS NOT NULL "
+            "END",
+            name="ck_reconciliation_items_shape",
+        ),
+        Index("ix_reconciliation_items_run_kind", "run_id", "kind", "position"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("reconciliation_runs.id")
+    )
+    position: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[ReconciliationItemKind] = mapped_column(
+        _enum(ReconciliationItemKind, "reconciliation_item_kind")
+    )
+    method: Mapped[MatchMethod | None] = mapped_column(_enum(MatchMethod, "match_method"))
+    statement_line: Mapped[int | None] = mapped_column(Integer)
+    statement_date: Mapped[dt.date | None] = mapped_column(Date)
+    statement_amount: Mapped[int | None] = mapped_column(BigInteger)
+    statement_reference: Mapped[str | None] = mapped_column(String(200))
+    statement_description: Mapped[str | None] = mapped_column(String(500))
+    statement_transaction_id: Mapped[str | None] = mapped_column(String(200))
+    entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("journal_entries.id")
+    )
+    ledger_date: Mapped[dt.date | None] = mapped_column(Date)
+    ledger_amount: Mapped[int | None] = mapped_column(BigInteger)
+    ledger_reference: Mapped[str | None] = mapped_column(String(200))
+
+    @property
+    def difference(self) -> int | None:
+        if self.statement_amount is None or self.ledger_amount is None:
+            return None
+        return self.statement_amount - self.ledger_amount

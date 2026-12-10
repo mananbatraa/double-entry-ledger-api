@@ -33,6 +33,7 @@ BASE_URL = os.environ.get(
     "LEDGER_TEST_DATABASE_URL", "postgresql+psycopg://postgres:postgres@localhost:5432/postgres"
 )
 TABLES = (
+    "reconciliation_items, reconciliation_runs, "
     "webhook_attempts, webhook_deliveries, webhook_events, webhook_endpoints, "
     "postings, journal_entries, accounts, idempotency_keys"
 )

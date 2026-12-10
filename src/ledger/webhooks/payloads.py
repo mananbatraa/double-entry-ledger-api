@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ledger.models import Account, JournalEntry, WebhookEvent
+from ledger.models import Account, JournalEntry, ReconciliationRun, WebhookEvent
 
 
 def account_payload(a: Account) -> dict[str, Any]:
@@ -52,6 +52,40 @@ def entry_payload(e: JournalEntry) -> dict[str, Any]:
             }
             for p in e.postings
         ],
+    }
+
+
+def reconciliation_payload(r: ReconciliationRun) -> dict[str, Any]:
+    return {
+        "id": str(r.id),
+        "seq": r.seq,
+        "account_id": str(r.account_id),
+        "currency": r.currency,
+        "status": r.status.value,
+        "statement_sha256": r.statement_sha256,
+        "statement_filename": r.statement_filename,
+        "period_start": r.period_start.isoformat(),
+        "period_end": r.period_end.isoformat(),
+        "date_window_days": r.date_window_days,
+        "statement_lines": r.statement_lines,
+        "matched": r.matched,
+        "amount_mismatches": r.amount_mismatches,
+        "statement_only": r.statement_only,
+        "ledger_only": r.ledger_only,
+        "statement_total": r.statement_total,
+        "ledger_total": r.ledger_total,
+        "ledger_opening_balance": r.ledger_opening_balance,
+        "ledger_closing_balance": r.ledger_closing_balance,
+        "adjusted_opening_balance": r.adjusted_opening_balance,
+        "adjusted_closing_balance": r.adjusted_closing_balance,
+        "statement_opening_balance": r.statement_opening_balance,
+        "statement_closing_balance": r.statement_closing_balance,
+        "closing_difference": (
+            None
+            if r.statement_closing_balance is None
+            else r.statement_closing_balance - r.adjusted_closing_balance
+        ),
+        "created_at": r.created_at.isoformat().replace("+00:00", "Z"),
     }
 
 

@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     #: How long the previous secret keeps signing after a rotation.
     webhook_secret_grace_hours: int = Field(default=24, ge=0)
 
+    # Reconciliation -----------------------------------------------------------------
+    #: Largest statement upload accepted, in bytes and in lines.
+    reconciliation_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    reconciliation_max_lines: int = Field(default=50_000, ge=1)
+    #: Default tolerance between a statement date and the ledger's effective date.
+    reconciliation_window_days: int = Field(default=3, ge=0, le=31)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
