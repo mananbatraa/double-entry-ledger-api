@@ -24,6 +24,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ledger import metrics
 from ledger.domain import (
     MAX_AMOUNT,
     AccountType,
@@ -202,6 +203,13 @@ def post_entry(
     # Outbox: the event commits (or rolls back) together with the entry.
     kind = EventType.ENTRY_REVERSED if reverses_entry_id else EventType.ENTRY_POSTED
     webhooks.emit(s, kind, entry_payload(entry))
+    metrics.count(s, metrics.ENTRIES, kind="reversal" if reverses_entry_id else "posted")
+    volume: dict[str, int] = {}
+    for p in items:
+        if p.direction is Direction.DEBIT:
+            volume[p.currency] = volume.get(p.currency, 0) + p.amount
+    for currency, amount in volume.items():
+        metrics.count(s, metrics.VOLUME, amount, currency=currency)
     return entry
 
 

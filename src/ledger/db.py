@@ -13,6 +13,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
+from ledger import metrics
 from ledger.config import Settings
 
 log = logging.getLogger(__name__)
@@ -62,8 +63,13 @@ class Database:
                 with self.sessions() as s, s.begin():
                     return fn(s)
             except DBAPIError as exc:
-                if not is_retryable(exc) or attempt == attempts:
+                if not is_retryable(exc):
                     raise
+                code = sqlstate(exc) or "unknown"
+                if attempt == attempts:
+                    metrics.TX_RETRIES_EXHAUSTED.labels(code).inc()
+                    raise
+                metrics.TX_RETRIES.labels(code).inc()
                 delay = min(0.2, 0.005 * 2**attempt) * random.uniform(0.5, 1.5)  # noqa: S311
                 log.info("retrying transaction (sqlstate %s, attempt %d)", sqlstate(exc), attempt)
                 time.sleep(delay)

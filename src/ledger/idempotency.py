@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,7 @@ from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ledger import metrics
 from ledger.db import Database, sqlstate
 from ledger.errors import IdempotencyKeyReused, ValidationFailed
 from ledger.models import IdempotencyRecord
@@ -40,6 +42,10 @@ class IdempotentResult:
     status: int
     body: dict[str, Any]
     replayed: bool
+
+
+#: Scopes embed resource ids; metric labels must not (one series per id).
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
 def fingerprint(scope: str, payload: Any) -> str:
@@ -58,6 +64,7 @@ def _replay(record: IdempotencyRecord, request_hash: str, key: str) -> Idempoten
         raise IdempotencyKeyReused(
             f"idempotency key {key!r} was already used with a different request body"
         )
+    metrics.IDEMPOTENT_REPLAYS.labels(_UUID.sub("{id}", record.scope)).inc()
     return IdempotentResult(record.response_status, record.response_body, replayed=True)
 
 

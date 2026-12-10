@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     #: Largest page a list endpoint returns.
     max_page_size: int = Field(default=200, ge=1)
     log_level: str = "INFO"
+    #: Serve Prometheus metrics at /metrics and count requests.
+    metrics_enabled: bool = True
 
     # Webhooks ---------------------------------------------------------------------
     #: Allow plain-http endpoint URLs (local development and tests only).
@@ -44,6 +46,8 @@ class Settings(BaseSettings):
     webhook_poll_interval_seconds: float = Field(default=1.0, gt=0)
     #: How long the previous secret keeps signing after a rotation.
     webhook_secret_grace_hours: int = Field(default=24, ge=0)
+    #: Port of the worker's own Prometheus endpoint (0 turns it off).
+    webhook_worker_metrics_port: int = Field(default=9101, ge=0, le=65535)
 
     # Reconciliation -----------------------------------------------------------------
     #: Largest statement upload accepted, in bytes and in lines.

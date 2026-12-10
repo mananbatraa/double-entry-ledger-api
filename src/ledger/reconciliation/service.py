@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from sqlalchemy import Date, case, cast, func, literal, null, select, union_all
 from sqlalchemy.orm import Session
 
+from ledger import metrics
 from ledger.domain import (
     Direction,
     EventType,
@@ -227,6 +228,9 @@ def reconcile(
     s.add_all(_item_row(run.id, n, item) for n, item in enumerate(items, start=1))
     s.flush()
     webhooks.emit(s, EventType.RECONCILIATION_COMPLETED, reconciliation_payload(run))
+    metrics.count(s, metrics.RECONCILIATIONS, status=str(run.status))
+    for kind, n in counts.items():
+        metrics.count(s, metrics.RECONCILIATION_ITEMS, n, kind=str(kind))
     return run
 
 

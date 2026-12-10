@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from ledger import metrics
 from ledger.api import reconciliations, webhooks
 from ledger.api.routes import health, router
 from ledger.config import Settings, get_settings
@@ -94,4 +95,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.include_router(router)
     app.include_router(webhooks.router)
     app.include_router(reconciliations.router)
+    if settings.metrics_enabled:
+        app.add_middleware(metrics.HttpMetrics)
+
+        @app.get("/metrics", include_in_schema=False)
+        def prometheus_metrics(request: Request) -> Response:
+            # Sync handler: the scrape-time queries run in the thread pool.
+            body, content_type = metrics.render(request.app.state.db)
+            return Response(body, media_type=content_type)
+
     return app

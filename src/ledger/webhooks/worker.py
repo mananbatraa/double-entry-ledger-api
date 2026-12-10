@@ -26,7 +26,7 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ledger import __version__
+from ledger import __version__, metrics
 from ledger.config import Settings
 from ledger.db import Database
 from ledger.domain import DeliveryStatus
@@ -121,6 +121,9 @@ def claim(db: Database, settings: Settings, *, limit: int | None = None) -> list
                 if not endpoint.enabled:
                     d.status = DeliveryStatus.DEAD
                     d.last_error = f"endpoint disabled: {endpoint.disabled_reason or 'unknown'}"
+                    metrics.count(
+                        s, metrics.WEBHOOK_SETTLED, status="dead", reason="endpoint_disabled"
+                    )
                     continue
                 d.attempts += 1
                 d.next_attempt_at = func.now() + func.make_interval(
@@ -160,9 +163,13 @@ def send(c: Claim, client: httpx.Client) -> Outcome:
     try:
         r = client.post(c.url, content=c.body, headers=headers)
     except httpx.HTTPError as exc:
-        ms = int((time.perf_counter() - start) * 1000)
+        elapsed = time.perf_counter() - start
+        metrics.WEBHOOK_ATTEMPT_LATENCY.observe(elapsed)
+        ms = int(elapsed * 1000)
         return Outcome(None, f"{type(exc).__name__}: {exc}"[:SNIPPET], None, ms)
-    ms = int((time.perf_counter() - start) * 1000)
+    elapsed = time.perf_counter() - start
+    metrics.WEBHOOK_ATTEMPT_LATENCY.observe(elapsed)
+    ms = int(elapsed * 1000)
     error = None if 200 <= r.status_code < 300 else f"HTTP {r.status_code}"
     return Outcome(r.status_code, error, r.text[:SNIPPET], ms, _retry_after(r))
 
@@ -255,6 +262,24 @@ def _apply(
     return d.status
 
 
+def _observe(o: Outcome, status: DeliveryStatus | None) -> None:
+    """Count one attempt and, if it settled the delivery, why."""
+    if o.ok:
+        outcome = "success"
+    elif o.status_code is None:
+        outcome = "network_error"
+    else:
+        outcome = "http_error"
+    metrics.WEBHOOK_ATTEMPTS.labels(outcome).inc()
+    if status is None:
+        metrics.WEBHOOK_STALE.inc()
+    elif status is DeliveryStatus.SUCCEEDED:
+        metrics.WEBHOOK_SETTLED.labels("succeeded", "delivered").inc()
+    elif status is DeliveryStatus.DEAD:
+        reason = "gone" if o.status_code == 410 else "attempts_exhausted"
+        metrics.WEBHOOK_SETTLED.labels("dead", reason).inc()
+
+
 def make_client(settings: Settings, transport: httpx.BaseTransport | None = None) -> httpx.Client:
     return httpx.Client(
         timeout=settings.webhook_timeout_seconds,
@@ -281,6 +306,7 @@ class Worker:
         outcomes = list(self._pool.map(lambda c: send(c, self.client), claims))
         statuses = record_batch(self.db, self.settings, list(zip(claims, outcomes, strict=True)))
         for c, o, st in zip(claims, outcomes, statuses, strict=True):
+            _observe(o, st)
             level = logging.DEBUG if o.ok else logging.INFO
             log.log(
                 level,
@@ -303,7 +329,9 @@ class Worker:
                 done = self.run_once()
             except Exception:
                 log.exception("webhook worker iteration failed")
+                metrics.WORKER_ERRORS.inc()
                 done = []
+            metrics.WORKER_LAST_POLL.set_to_current_time()
             if not done:
                 stop.wait(self.settings.webhook_poll_interval_seconds)
         log.info("webhook worker stopped")

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from ledger import metrics
 from ledger.domain import DeliveryStatus, EventType
 from ledger.errors import Conflict, NotFound, ValidationFailed
 from ledger.models import WebhookDelivery, WebhookEndpoint, WebhookEvent
@@ -198,6 +199,7 @@ def emit(
             )
         )
     s.flush()
+    metrics.count(s, metrics.EVENTS, type=type)
     return event
 
 

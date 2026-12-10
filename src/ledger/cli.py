@@ -43,8 +43,18 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    import tempfile
+
     import uvicorn
 
+    from ledger.metrics import MULTIPROC_ENV, prepare_multiprocess_dir
+
+    if args.workers > 1:
+        # Each worker process keeps its own counters; they meet in files in this
+        # directory, which /metrics merges (see ledger.metrics).
+        prepare_multiprocess_dir(
+            os.environ.get(MULTIPROC_ENV) or tempfile.mkdtemp(prefix="ledger-metrics-")
+        )
     uvicorn.run(
         "ledger.api.app:create_app",
         factory=True,
@@ -104,6 +114,11 @@ def cmd_webhooks_worker(args: argparse.Namespace) -> int:
     logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # the worker logs each attempt itself
     db = Database(settings)
+    if settings.webhook_worker_metrics_port and not args.once:
+        from prometheus_client import start_http_server
+
+        start_http_server(settings.webhook_worker_metrics_port)
+        logging.info("worker metrics on :%d/metrics", settings.webhook_worker_metrics_port)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
