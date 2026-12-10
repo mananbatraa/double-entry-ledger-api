@@ -52,7 +52,14 @@ for p in d['panels']:
   [ "$status" = success ] || fail "query error: $expr -> $out"
   if grep -Eq "$must_have_data" <<<"$expr"; then
     n=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["result"]))' <<<"$out")
-    [ "$n" -gt 0 ] || fail "no data for: $expr"
+    if [ "$n" -eq 0 ]; then
+      metric=$(grep -oE 'ledger_[a-z_]+' <<<"$expr" | head -1)
+      echo "diagnostics for $metric:" >&2
+      query "count_over_time(${metric}[5m])" >&2; echo >&2
+      query "$metric" >&2; echo >&2
+      for _ in 1 2 3 4; do curl -fsS "${API:-http://localhost:8000}/metrics" | grep "^$metric" >&2 || echo "(absent)" >&2; done
+      fail "no data for: $expr"
+    fi
   fi
 done
 echo "dashboard queries evaluate"
