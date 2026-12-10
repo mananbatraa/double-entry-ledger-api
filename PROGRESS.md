@@ -17,16 +17,38 @@ Handoff notes between build runs (slot Dec 9-10 2026).
 - Found and fixed a double-spend bug (stale identity-map balances in transfer()).
 - CI: lint (ruff, format, mypy strict), pytest against Postgres service, compose smoke.
 
+### Run 2 (Dec 9, 4:40 PM)
+- Migration 0002: webhook_endpoints, webhook_events (append-only outbox + public event
+  log), webhook_deliveries (status, attempts/max_attempts, next_attempt_at, partial index
+  on pending), webhook_attempts (per-attempt log).
+- Outbox: `create_account` emits `account.created`, `post_entry` emits `entry.posted` /
+  `entry.reversed`, in the same transaction; fan-out by `event_types` and `enabled`.
+  Settings reach services through `Session.info["settings"]`.
+- `ledger.webhooks.signing`: `t=..,v1=..` HMAC-SHA256 over `t.body`, multi-v1 for secret
+  rotation (grace period), constant-time verify with tolerance window.
+- Worker (`ledger webhooks-worker`): SKIP LOCKED claim with lease, concurrent sends,
+  one transaction to record a batch, attempt number as fencing token, equal-jitter
+  exponential backoff, Retry-After, 410 disables endpoint and cancels its queue,
+  redirects not followed.
+- API: webhook endpoint CRUD, rotate-secret, ping, deliveries list/detail (attempt log),
+  redeliver, `/v1/events` log. Reference receiver (`python -m ledger.webhooks.receiver`),
+  compose services `webhook-worker` + `webhook-receiver`, smoke checks a signed webhook.
+- Eager defaults (RETURNING) on ledger models.
+- Bugs found while benchmarking: a claim batch made only of rows for disabled endpoints
+  returned [] and made the worker sleep (now loops); stdlib receiver backlog of 5 stalled
+  batches (now 128).
+- Benchmarks: outbox costs ~3% API throughput; one worker ~466 deliveries/s.
+
 ## Test status
-- 81 tests passing locally (`uv run pytest`), ruff + mypy strict clean.
+- 135 tests passing locally (`uv run pytest`, ~12 s), ruff + format + mypy strict clean.
+- Smoke script passed locally against API + worker + receiver processes (Docker image
+  builds cannot download packages in the sandbox; CI runs the compose smoke).
 
 ## Next steps
-1. Outbound webhooks: endpoints table, event outbox written in the posting transaction,
-   delivery worker (FOR UPDATE SKIP LOCKED), HMAC-SHA256 signature `t=...,v1=...`,
-   exponential backoff with jitter, dead after N attempts, redelivery endpoint, tests with
-   httpx MockTransport and signature verification helper.
-2. Reconciliation: upload statement CSV for an account, match by external_ref then
+1. Reconciliation: upload statement CSV for an account, match by external_ref then
    amount+date window, persist run + items (matched / statement-only / ledger-only /
    amount mismatch), API + CLI, tests incl. property test that a statement generated from
    the ledger fully matches.
-3. Account balance snapshots or metrics (Prometheus) if time; final README polish.
+   Emit a `reconciliation.completed` webhook.
+2. Prometheus metrics (deliveries by status, queue age, API latency) if time; final
+   README polish.
