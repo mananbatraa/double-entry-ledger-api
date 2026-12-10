@@ -42,6 +42,16 @@ class Settings(BaseSettings):
     webhook_lease_seconds: float = Field(default=60.0, gt=0)
     #: Deliveries claimed per worker poll, and sent concurrently.
     webhook_batch_size: int = Field(default=50, ge=1, le=500)
+    #: Fairness: at most this many deliveries per endpoint in one claimed batch, so one
+    #: endpoint's backlog (or retry storm) cannot fill a whole batch.
+    webhook_max_per_endpoint: int = Field(default=10, ge=1, le=500)
+    #: Circuit breaker: after this many consecutive failed attempts an endpoint's
+    #: deliveries are held (no attempts spent) until a cooldown passes, then a single
+    #: probe decides whether to close the circuit. 0 turns the breaker off.
+    webhook_circuit_failure_threshold: int = Field(default=5, ge=0)
+    #: Cooldown after the circuit opens; doubles after each failed probe, capped.
+    webhook_circuit_cooldown_seconds: float = Field(default=30.0, gt=0)
+    webhook_circuit_cooldown_max_seconds: float = Field(default=900.0, gt=0)
     #: Sleep between polls when the queue is empty.
     webhook_poll_interval_seconds: float = Field(default=1.0, gt=0)
     #: How long the previous secret keeps signing after a rotation.

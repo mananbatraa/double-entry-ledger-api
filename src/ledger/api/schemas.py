@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -265,6 +265,26 @@ class IntegrityOut(BaseModel):
     unbalanced_entries: list[str]
 
 
+class CircuitOut(BaseModel):
+    """Circuit breaker state. ``open``: deliveries are held until ``open_until``.
+    ``half_open``: the cooldown passed and one probe decides. ``closed``: normal."""
+
+    state: Literal["closed", "open", "half_open"]
+    consecutive_failures: int
+    open_until: dt.datetime | None
+
+    @classmethod
+    def of(cls, e: WebhookEndpoint, now: dt.datetime | None = None) -> CircuitOut:
+        until = e.circuit_open_until
+        if until is None:
+            state: Literal["closed", "open", "half_open"] = "closed"
+        elif until > (now or dt.datetime.now(dt.UTC)):
+            state = "open"
+        else:
+            state = "half_open"
+        return cls(state=state, consecutive_failures=e.consecutive_failures, open_until=until)
+
+
 class WebhookEndpointOut(BaseModel):
     id: uuid.UUID
     url: str
@@ -273,6 +293,7 @@ class WebhookEndpointOut(BaseModel):
     enabled: bool
     disabled_reason: str | None
     previous_secret_expires_at: dt.datetime | None
+    circuit: CircuitOut
     created_at: dt.datetime
 
     @classmethod
@@ -285,6 +306,7 @@ class WebhookEndpointOut(BaseModel):
             enabled=e.enabled,
             disabled_reason=e.disabled_reason,
             previous_secret_expires_at=e.previous_secret_expires_at,
+            circuit=CircuitOut.of(e),
             created_at=e.created_at,
         )
 

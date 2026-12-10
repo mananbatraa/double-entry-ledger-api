@@ -129,6 +129,12 @@ WEBHOOK_STALE = Counter(
     "Attempt results dropped because another worker took the delivery over after the "
     "lease expired.",
 )
+WEBHOOK_CIRCUIT_TRANSITIONS = Counter(
+    "ledger_webhook_circuit_transitions_total",
+    "Endpoint circuit breaker transitions: to=open (tripped, or a failed half-open "
+    "probe) and to=closed (an attempt succeeded again).",
+    ["to"],
+)
 WEBHOOK_ATTEMPT_LATENCY = Histogram(
     "ledger_webhook_attempt_duration_seconds",
     "Time for one webhook POST, including connection setup.",
@@ -207,17 +213,25 @@ _STATE_SQL = text(
     """
     SELECT
       count(*) AS pending,
-      count(*) FILTER (WHERE next_attempt_at <= now()) AS due,
-      coalesce(extract(epoch FROM now() - min(created_at)), 0) AS oldest_pending,
-      coalesce(
-        extract(epoch FROM now() - min(next_attempt_at) FILTER (WHERE next_attempt_at <= now())),
-        0
-      ) AS lag
-    FROM webhook_deliveries
-    WHERE status = 'pending'
+      count(*) FILTER (WHERE ready) AS due,
+      count(*) FILTER (WHERE d.next_attempt_at <= now() AND NOT ready) AS held,
+      coalesce(extract(epoch FROM now() - min(d.created_at)), 0) AS oldest_pending,
+      coalesce(extract(epoch FROM now() - min(d.next_attempt_at) FILTER (WHERE ready)), 0) AS lag
+    FROM webhook_deliveries d
+    JOIN webhook_endpoints e ON e.id = d.endpoint_id
+    CROSS JOIN LATERAL (
+      SELECT d.next_attempt_at <= now()
+             AND (e.circuit_open_until IS NULL OR e.circuit_open_until <= now()) AS ready
+    ) r
+    WHERE d.status = 'pending'
     """
 )
-_ENDPOINTS_SQL = text("SELECT enabled, count(*) FROM webhook_endpoints GROUP BY enabled")
+_ENDPOINTS_SQL = text(
+    """
+    SELECT enabled, count(*), count(*) FILTER (WHERE enabled AND circuit_open_until IS NOT NULL)
+    FROM webhook_endpoints GROUP BY enabled
+    """
+)
 
 
 class LedgerStateCollector(Collector):
@@ -239,7 +253,11 @@ class LedgerStateCollector(Collector):
                 s.execute(text(f"SET LOCAL statement_timeout = {int(self.timeout_ms)}"))
                 s.execute(text("SET TRANSACTION READ ONLY"))
                 q = s.execute(_STATE_SQL).one()
-                endpoints = {bool(e): int(n) for e, n in s.execute(_ENDPOINTS_SQL)}
+                endpoints: dict[bool, int] = {}
+                tripped = 0
+                for enabled, n, open_ in s.execute(_ENDPOINTS_SQL):
+                    endpoints[bool(enabled)] = int(n)
+                    tripped += int(open_)
         except Exception:  # a broken scrape must still report that it is broken
             up.add_metric([], 0)
             yield up
@@ -258,8 +276,20 @@ class LedgerStateCollector(Collector):
         )
         yield _gauge(
             "ledger_webhook_due_deliveries",
-            "Pending deliveries whose next attempt time has passed (the worker's backlog).",
+            "Pending deliveries whose next attempt time has passed and whose endpoint's "
+            "circuit is not open (the worker's backlog).",
             q.due,
+        )
+        yield _gauge(
+            "ledger_webhook_held_deliveries",
+            "Due deliveries held back because their endpoint's circuit is open (they spend "
+            "no attempts and are not counted as backlog).",
+            q.held,
+        )
+        yield _gauge(
+            "ledger_webhook_open_circuits",
+            "Enabled endpoints whose circuit breaker is tripped (open or half-open).",
+            tripped,
         )
         yield _gauge(
             "ledger_webhook_oldest_pending_age_seconds",
@@ -269,8 +299,8 @@ class LedgerStateCollector(Collector):
         )
         yield _gauge(
             "ledger_webhook_delivery_lag_seconds",
-            "How overdue the most overdue due delivery is (0 when none): the worker is "
-            "not keeping up.",
+            "How overdue the most overdue due delivery is, excluding deliveries held by an "
+            "open circuit (0 when none): the worker is not keeping up.",
             float(q.lag),
         )
         fam = GaugeMetricFamily(

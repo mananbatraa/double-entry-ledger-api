@@ -23,8 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import httpx
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, and_, case, func, or_, select, true, update
+from sqlalchemy.orm import Session, aliased
 
 from ledger import __version__, metrics
 from ledger.config import Settings
@@ -52,6 +52,8 @@ class Claim:
     event_id: uuid.UUID
     event_type: str
     body: bytes
+    #: The half-open circuit's single trial request for its endpoint.
+    probe: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,29 +95,97 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None  # HTTP-date form is not worth supporting here
 
 
+def _due_ids(settings: Settings) -> Select[tuple[uuid.UUID]]:
+    """Ids of claimable deliveries: each endpoint's oldest due rows, a fair share each.
+
+    For every endpoint a LATERAL subquery takes at most ``webhook_max_per_endpoint`` of
+    its due deliveries (only one, the probe, when its circuit is half-open), walking the
+    per-endpoint partial index. Endpoints whose circuit is open are skipped entirely:
+    their deliveries wait without spending attempts. Disabled endpoints stay visible so
+    stray rows queued for them get settled.
+    """
+    e = WebhookEndpoint
+    d = aliased(WebhookDelivery)
+    tripped = e.circuit_open_until.is_not(None)
+    share = case((and_(e.enabled, tripped), 1), else_=settings.webhook_max_per_endpoint)
+    per_endpoint = (
+        select(d.id)
+        .where(
+            d.endpoint_id == e.id,
+            d.status == DeliveryStatus.PENDING,
+            d.next_attempt_at <= func.now(),
+        )
+        .order_by(d.next_attempt_at, d.created_at, d.id)
+        .limit(share)
+        .correlate(e)
+        .lateral()
+    )
+    return (
+        select(per_endpoint.c.id)
+        .select_from(e)
+        .join(per_endpoint, true())
+        .where(or_(~e.enabled, ~tripped, e.circuit_open_until <= func.now()))
+    )
+
+
+def _take_probe(s: Session, endpoint_id: uuid.UUID, lease: float) -> bool:
+    """Claim the single half-open probe slot of a tripped endpoint.
+
+    The conditional UPDATE serialises competing workers on the endpoint row: the first
+    pushes ``circuit_open_until`` one lease ahead (so nobody else probes meanwhile), and
+    the others re-check the condition after it commits, find it false and back off.
+    """
+    result = s.execute(
+        update(WebhookEndpoint)
+        .where(
+            WebhookEndpoint.id == endpoint_id,
+            WebhookEndpoint.circuit_open_until <= func.now(),
+        )
+        .values(circuit_open_until=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, lease))
+        .execution_options(synchronize_session=False)
+    )
+    return bool(getattr(result, "rowcount", 0))
+
+
 def claim(db: Database, settings: Settings, *, limit: int | None = None) -> list[Claim]:
-    """Take up to ``limit`` due deliveries and lease them to this worker."""
+    """Take up to ``limit`` due deliveries and lease them to this worker.
+
+    Fairness: no endpoint gets more than ``webhook_max_per_endpoint`` rows of a batch,
+    and endpoints with an open circuit get none (see :func:`_due_ids`).
+    """
     n = limit or settings.webhook_batch_size
 
     def tx(s: Session) -> list[Claim]:
         claims: list[Claim] = []
         # Loop so a batch made up only of rows for disabled endpoints (which are settled
-        # here as dead) does not look like an empty queue to the caller.
-        while not claims:
+        # here as dead) does not look like an empty queue to the caller. Stop as soon as
+        # a pass settles nothing, or rows we skipped would be selected forever.
+        progressed = True
+        while not claims and progressed:
+            progressed = False
             rows = list(
                 s.scalars(
                     select(WebhookDelivery)
                     .where(
+                        WebhookDelivery.id.in_(_due_ids(settings)),
+                        # Repeated on the locked row itself: if another worker leased
+                        # this row after our snapshot, Postgres re-checks these columns
+                        # on the new row version (the subquery is not re-run) and drops
+                        # it. Without them two workers could send the same delivery.
                         WebhookDelivery.status == DeliveryStatus.PENDING,
                         WebhookDelivery.next_attempt_at <= func.now(),
                     )
-                    .order_by(WebhookDelivery.next_attempt_at)
+                    # Ties go by creation time (then id, so the order is stable).
+                    .order_by(
+                        WebhookDelivery.next_attempt_at,
+                        WebhookDelivery.created_at,
+                        WebhookDelivery.id,
+                    )
                     .limit(n)
                     .with_for_update(skip_locked=True, of=WebhookDelivery)
+                    .execution_options(populate_existing=True)
                 ).unique()
             )
-            if not rows:
-                break
             for d in rows:
                 endpoint: WebhookEndpoint = d.endpoint
                 if not endpoint.enabled:
@@ -124,7 +194,12 @@ def claim(db: Database, settings: Settings, *, limit: int | None = None) -> list
                     metrics.count(
                         s, metrics.WEBHOOK_SETTLED, status="dead", reason="endpoint_disabled"
                     )
+                    progressed = True
                     continue
+                if endpoint.circuit_open_until is not None and not _take_probe(
+                    s, endpoint.id, settings.webhook_lease_seconds
+                ):
+                    continue  # another worker is probing this endpoint right now
                 d.attempts += 1
                 d.next_attempt_at = func.now() + func.make_interval(
                     0, 0, 0, 0, 0, 0, settings.webhook_lease_seconds
@@ -141,6 +216,7 @@ def claim(db: Database, settings: Settings, *, limit: int | None = None) -> list
                         event_id=d.event.id,
                         event_type=d.event.type,
                         body=body.encode(),
+                        probe=endpoint.circuit_open_until is not None,
                     )
                 )
             s.flush()
@@ -213,9 +289,81 @@ def record_batch(
                 .execution_options(populate_existing=True)
             ).unique()
         }
-        return [_apply(s, settings, rows[c.delivery_id], c, o) for c, o in results]
+        # Endpoints next, also in one order. The 410 path and the circuit update below
+        # both change them; locking them all up front keeps the lock order fixed.
+        endpoint_ids = sorted({c.endpoint_id for c, _ in results})
+        endpoints = {
+            e.id: e
+            for e in s.scalars(
+                select(WebhookEndpoint)
+                .where(WebhookEndpoint.id.in_(endpoint_ids))
+                .order_by(WebhookEndpoint.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        }
+        statuses = [_apply(s, settings, rows[c.delivery_id], c, o) for c, o in results]
+        tally: dict[uuid.UUID, list[tuple[Claim, Outcome]]] = {}
+        for (c, o), st in zip(results, statuses, strict=True):
+            if st is not None and o.status_code != 410:  # 410 already disabled it
+                tally.setdefault(c.endpoint_id, []).append((c, o))
+        for endpoint_id, attempts in tally.items():
+            _update_circuit(s, settings, endpoints[endpoint_id], attempts)
+        return statuses
 
     return db.transact(tx)
+
+
+def circuit_cooldown(opens: int, *, base: float, cap: float) -> float:
+    """Wait after the circuit opens for the ``opens``-th time in a row (1 = the first
+    trip): ``base``, doubled per failed probe since, capped."""
+    return min(cap, base * 2.0 ** min(max(opens - 1, 0), 30))
+
+
+def _update_circuit(
+    s: Session,
+    settings: Settings,
+    e: WebhookEndpoint,
+    attempts: Sequence[tuple[Claim, Outcome]],
+) -> None:
+    """Feed one batch's results for an endpoint into its circuit breaker.
+
+    Attempts in a batch ran concurrently, so their order means nothing: any success
+    shows the receiver is up and closes the circuit; otherwise every failure counts.
+    A failed probe re-opens the circuit with a doubled cooldown. Failures of attempts
+    that were already in flight when the circuit opened only add to the count: they
+    neither extend the cooldown nor count as another trip.
+    """
+    if not e.enabled:
+        return
+    if any(o.ok for _, o in attempts):
+        if e.circuit_open_until is not None:
+            metrics.count(s, metrics.WEBHOOK_CIRCUIT_TRANSITIONS, to="closed")
+            log.info("circuit closed for endpoint %s", e.id)
+        e.consecutive_failures = 0
+        e.circuit_open_count = 0
+        e.circuit_open_until = None
+        return
+    e.consecutive_failures += len(attempts)
+    threshold = settings.webhook_circuit_failure_threshold
+    if threshold == 0 or e.consecutive_failures < threshold:
+        return
+    if e.circuit_open_until is not None and not any(c.probe for c, _ in attempts):
+        return  # stragglers from before the trip
+    e.circuit_open_count += 1
+    cooldown = circuit_cooldown(
+        e.circuit_open_count,
+        base=settings.webhook_circuit_cooldown_seconds,
+        cap=settings.webhook_circuit_cooldown_max_seconds,
+    )
+    e.circuit_open_until = func.now() + func.make_interval(0, 0, 0, 0, 0, 0, cooldown)
+    metrics.count(s, metrics.WEBHOOK_CIRCUIT_TRANSITIONS, to="open")
+    log.warning(
+        "circuit open for endpoint %s after %d consecutive failures; holding deliveries %.0fs",
+        e.id,
+        e.consecutive_failures,
+        cooldown,
+    )
 
 
 def _apply(

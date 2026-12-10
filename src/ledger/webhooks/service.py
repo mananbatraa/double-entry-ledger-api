@@ -102,8 +102,9 @@ def update_endpoint(
     enabled: bool | None = None,
 ) -> WebhookEndpoint:
     e = get_endpoint(s, endpoint_id, lock=True)
-    if url is not None:
+    if url is not None and url != e.url:
         e.url = validate_url(url, allow_http=allow_http)
+        _close_circuit(e)  # a new URL has no failure history
     if description is not None:
         e.description = description
     if event_types is not None:
@@ -112,8 +113,24 @@ def update_endpoint(
         if enabled:
             e.enabled = True
             e.disabled_reason = None
+            _close_circuit(e)
         else:
             disable_endpoint(s, e, "disabled by API")
+    s.flush()
+    return e
+
+
+def _close_circuit(e: WebhookEndpoint) -> None:
+    e.consecutive_failures = 0
+    e.circuit_open_count = 0
+    e.circuit_open_until = None
+
+
+def reset_circuit(s: Session, endpoint_id: uuid.UUID) -> WebhookEndpoint:
+    """Close an endpoint's circuit now (the operator fixed the receiver): its held
+    deliveries go out on the worker's next poll instead of waiting for a probe."""
+    e = get_endpoint(s, endpoint_id, lock=True)
+    _close_circuit(e)
     s.flush()
     return e
 

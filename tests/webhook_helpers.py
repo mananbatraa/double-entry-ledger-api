@@ -43,8 +43,15 @@ def make_worker(db: Database, settings: Settings, receiver: Receiver) -> Worker:
 
 
 def make_all_due(db: Database) -> None:
-    """Skip backoff waits and leases: every pending delivery becomes due now."""
+    """Skip backoff waits, leases and circuit cooldowns: every pending delivery becomes
+    due now, and every open circuit becomes half-open (one probe per batch)."""
     with db.engine.begin() as c:
+        c.execute(
+            text(
+                "UPDATE webhook_endpoints SET circuit_open_until = now() - interval '1 second' "
+                "WHERE circuit_open_until IS NOT NULL"
+            )
+        )
         c.execute(
             text(
                 "UPDATE webhook_deliveries SET next_attempt_at = now() - interval '1 second' "

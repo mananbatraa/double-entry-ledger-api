@@ -99,6 +99,12 @@ def rotate_secret(request: Request, endpoint_id: uuid.UUID, db: DB) -> WebhookEn
     )
 
 
+@router.post("/webhook-endpoints/{endpoint_id}/reset-circuit", response_model=WebhookEndpointOut)
+def reset_circuit(endpoint_id: uuid.UUID, db: DB) -> WebhookEndpointOut:
+    """Close a tripped circuit breaker so held deliveries are sent on the next poll."""
+    return db.transact(lambda s: WebhookEndpointOut.of(wh.reset_circuit(s, endpoint_id)))
+
+
 @router.post(
     "/webhook-endpoints/{endpoint_id}/ping", status_code=202, response_model=WebhookDeliveryOut
 )

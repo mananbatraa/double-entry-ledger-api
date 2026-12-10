@@ -157,6 +157,12 @@ class IdempotencyRecord(Base):
 
 class WebhookEndpoint(Base):
     __tablename__ = "webhook_endpoints"
+    __table_args__ = (
+        CheckConstraint(
+            "consecutive_failures >= 0 AND circuit_open_count >= 0",
+            name="ck_webhook_endpoints_failures",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     url: Mapped[str] = mapped_column(String(2000))
@@ -169,6 +175,14 @@ class WebhookEndpoint(Base):
     previous_secret: Mapped[str | None] = mapped_column(String(200))
     previous_secret_expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     disabled_reason: Mapped[str | None] = mapped_column(String(500))
+    #: Failed attempts since the last success (circuit breaker input).
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    #: Times the circuit opened since it last closed (first trip, then each failed
+    #: probe); the cooldown doubles with each.
+    circuit_open_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: Set while the circuit is tripped: deliveries wait until this time, then one probe
+    #: goes out (half-open). Cleared by a successful attempt.
+    circuit_open_until: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -205,6 +219,13 @@ class WebhookDelivery(Base):
             postgresql_where=text("status = 'pending'"),
         ),
         Index("ix_webhook_deliveries_endpoint", "endpoint_id", "created_at"),
+        # The claim query's per-endpoint walk (fair share per endpoint).
+        Index(
+            "ix_webhook_deliveries_endpoint_due",
+            "endpoint_id",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
