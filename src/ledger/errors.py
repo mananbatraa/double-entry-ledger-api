@@ -67,3 +67,18 @@ class IdempotencyKeyMissing(LedgerError):
     status_code = 400
     code = "idempotency_key_missing"
     title = "Idempotency-Key header is required"
+
+
+class Unauthenticated(LedgerError):
+    """No usable credentials: missing, malformed, unknown, revoked or expired API key."""
+
+    status_code = 401
+    code = "unauthenticated"
+    title = "Authentication required"
+    headers = {"WWW-Authenticate": 'Bearer realm="ledger"'}  # noqa: RUF012
+
+
+class InsufficientScope(LedgerError):
+    status_code = 403
+    code = "insufficient_scope"
+    title = "API key lacks the scope this request needs"
