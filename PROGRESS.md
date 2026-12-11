@@ -122,15 +122,25 @@ Handoff notes between build runs (slot Dec 9-10 2026).
   wasted; slow receiver (1 s timeouts), p50 41.9 s -> 39 ms, p99 44.4 s -> 1.0 s.
   (Bench receiver needed request_queue_size 128, same lesson as run 2.)
 
-## Test status
-- 284 tests passing locally (`uv run pytest`, ~30 s), ruff + format + mypy strict clean.
-- promtool: 20 rules, rule tests SUCCESS (Prometheus v3.5.0 image).
-- Smoke (incl. new circuit checks) passed locally against API (2 uvicorn workers), worker
-  and receiver processes.
-- CI green on e11407d (lint, test, promtool rules, compose-smoke incl. monitoring check).
+### Run 6 (Dec 10, 10:40 PM, final polish)
+- README read-through: configuration paragraph replaced by a table (variable, default,
+  meaning); second ER diagram for webhook and reconciliation tables; status note and the
+  alert count (14, not 13) corrected; test table row for the new suite.
+- Drift found and fixed: README missed `LEDGER_DB_MAX_OVERFLOW`; `.env.example` missed
+  `LEDGER_DB_MAX_OVERFLOW`, `LEDGER_METRICS_ENABLED`, `LEDGER_WEBHOOK_WORKER_METRICS_PORT`.
+- `tests/test_docs.py` (51 cases): every `Settings` field has a README row and an
+  `.env.example` line whose value parses (via pydantic) to the real default; the README's
+  alert count matches the rules file. Mutation-checked (stale default, missing env line).
 
-## Next steps (Dec 10 10:40 PM run is the final polish)
-1. Final polish: README read-through, check CI green on all 4 jobs.
-2. Possible later work (not for this slot): send without waiting for the whole batch
-   (pipeline claims as slots free) to remove the remaining 1 s tail behind a slow
-   endpoint's probe; reconciliation "resolve" workflow as an append-only table.
+## Test status
+- 335 tests passing locally (`uv run pytest`, ~25 s), ruff + format + mypy strict clean.
+- promtool: 20 rules (6 recording, 14 alerts), rule tests SUCCESS (CI `rules` job).
+- Smoke passed in run 5 against API, worker and receiver; no runtime code changed since.
+- CI: see the commit after this one for the final run's status.
+
+## Next steps
+Slot finished (Dec 9-10). Ideas for later, not scheduled:
+1. Send without waiting for the whole batch (pipeline claims as slots free) to remove the
+   remaining 1 s tail behind a slow endpoint's probe.
+2. Reconciliation "resolve" workflow as an append-only table (link an exception to the
+   adjusting entry that settled it).
