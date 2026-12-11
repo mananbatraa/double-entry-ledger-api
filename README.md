@@ -10,8 +10,9 @@ concurrent writers, every money-moving request is safe to retry with an
 written by a transactional outbox. A **reconciliation** job matches external bank or
 processor statements (CSV) against the ledger and records every exception.
 
-> Status: core ledger, webhooks, statement reconciliation and Prometheus metrics with
-> tested alert rules are done; see
+> Status: feature-complete for this build: core ledger, idempotency, signed webhooks with
+> per-endpoint fairness and circuit breakers, statement reconciliation, and Prometheus
+> metrics with tested alert rules and a Grafana dashboard. Build notes in
 > [PROGRESS.md](PROGRESS.md).
 
 ## Highlights
@@ -99,6 +100,62 @@ erDiagram
         text request_hash
         int response_status
         jsonb response_body
+    }
+```
+
+Webhooks and reconciliation add their own tables, all written in the same transactions as
+the ledger changes they describe (`webhook_events`, `webhook_attempts`, runs and items are
+append-only):
+
+```mermaid
+erDiagram
+    webhook_endpoints ||--o{ webhook_deliveries : "fan-out"
+    webhook_events ||--o{ webhook_deliveries : "one per subscribed endpoint"
+    webhook_deliveries ||--o{ webhook_attempts : "attempt log"
+    accounts ||--o{ reconciliation_runs : "statement for"
+    reconciliation_runs ||--|{ reconciliation_items : "matched + exceptions"
+    journal_entries |o--o{ reconciliation_items : "ledger side"
+    webhook_endpoints {
+        uuid id PK
+        text url
+        text_array event_types "empty = all"
+        bool enabled
+        text secret "previous_secret during rotation"
+        int consecutive_failures "circuit breaker"
+        timestamptz circuit_open_until
+    }
+    webhook_events {
+        uuid id PK
+        bigint seq UK "commit order, backfill cursor"
+        text type
+        jsonb payload
+    }
+    webhook_deliveries {
+        uuid id PK
+        enum status "pending|succeeded|dead"
+        int attempts "fencing token"
+        timestamptz next_attempt_at "due time or lease end"
+    }
+    webhook_attempts {
+        bigint id PK
+        int attempt
+        int status_code
+        int duration_ms
+    }
+    reconciliation_runs {
+        uuid id PK
+        enum status "reconciled|exceptions"
+        text statement_sha256
+        date period_start
+        date period_end
+        bigint adjusted_closing_balance
+    }
+    reconciliation_items {
+        bigint id PK
+        enum kind "matched|amount_mismatch|statement_only|ledger_only"
+        enum method "reference|amount_date"
+        bigint statement_amount
+        bigint ledger_amount
     }
 ```
 
@@ -350,7 +407,7 @@ duplicate references described in pass 1).
 ## Observability
 
 Prometheus metrics at `GET /metrics` on the API and on `:9101/metrics` of the webhook
-worker, 13 alert rules with promtool unit tests, a [runbook](docs/runbook.md) section per
+worker, 14 alert rules with promtool unit tests, a [runbook](docs/runbook.md) section per
 alert, and a provisioned Grafana dashboard:
 
 ```bash
@@ -455,21 +512,40 @@ uv run ledger serve --port 8000
 uv run ledger webhooks-worker       # in another shell; --once processes one batch
 ```
 
-Configuration (env vars, see `.env.example`): `LEDGER_DATABASE_URL`, `LEDGER_DB_POOL_SIZE`,
-`LEDGER_TX_MAX_RETRIES`, `LEDGER_IDEMPOTENCY_TTL_HOURS`, `LEDGER_MAX_PAGE_SIZE`,
-`LEDGER_LOG_LEVEL`, and for webhooks `LEDGER_WEBHOOK_MAX_ATTEMPTS`,
-`LEDGER_WEBHOOK_BACKOFF_BASE_SECONDS`, `LEDGER_WEBHOOK_BACKOFF_MAX_SECONDS`,
-`LEDGER_WEBHOOK_TIMEOUT_SECONDS`, `LEDGER_WEBHOOK_LEASE_SECONDS`,
-`LEDGER_WEBHOOK_BATCH_SIZE`, `LEDGER_WEBHOOK_MAX_PER_ENDPOINT`,
-`LEDGER_WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` (0 turns the breaker off),
-`LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_SECONDS`, `LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_MAX_SECONDS`,
-`LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS`,
-`LEDGER_WEBHOOK_SECRET_GRACE_HOURS` and `LEDGER_WEBHOOK_ALLOW_HTTP` (off by default: only
-`https` URLs), and for reconciliation `LEDGER_RECONCILIATION_MAX_BYTES`,
-`LEDGER_RECONCILIATION_MAX_LINES` and `LEDGER_RECONCILIATION_WINDOW_DAYS`, and for
-metrics `LEDGER_METRICS_ENABLED` (default on) and `LEDGER_WEBHOOK_WORKER_METRICS_PORT`
-(default 9101, 0 turns it off); `PROMETHEUS_MULTIPROC_DIR` overrides the directory
-`ledger serve --workers N` uses for per-process metric files. `ledger purge-idempotency-keys` removes keys past the TTL (run it from cron).
+Configuration is read from environment variables (or a `.env` file; `.env.example` lists
+them all). `tests/test_docs.py` checks that this table and `.env.example` name every
+setting with its real default.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LEDGER_DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/ledger` | SQLAlchemy URL of the Postgres database |
+| `LEDGER_DB_POOL_SIZE` | `10` | connection pool size per process |
+| `LEDGER_DB_MAX_OVERFLOW` | `10` | extra connections allowed above the pool under load |
+| `LEDGER_TX_MAX_RETRIES` | `5` | retries of a transaction that hit `40001`/`40P01` before answering `503` |
+| `LEDGER_IDEMPOTENCY_TTL_HOURS` | `24` | age after which `ledger purge-idempotency-keys` removes a key (run it from cron) |
+| `LEDGER_MAX_PAGE_SIZE` | `200` | largest page a list endpoint returns |
+| `LEDGER_LOG_LEVEL` | `INFO` | log level |
+| `LEDGER_METRICS_ENABLED` | `true` | serve `/metrics` on the API and count requests |
+| `LEDGER_WEBHOOK_ALLOW_HTTP` | `false` | accept plain `http` endpoint URLs (development only) |
+| `LEDGER_WEBHOOK_MAX_ATTEMPTS` | `8` | attempts per delivery before it is `dead` |
+| `LEDGER_WEBHOOK_BACKOFF_BASE_SECONDS` | `5` | retry n waits about `base * 2^(n-1)` (half jittered) |
+| `LEDGER_WEBHOOK_BACKOFF_MAX_SECONDS` | `3600` | cap on one retry delay |
+| `LEDGER_WEBHOOK_TIMEOUT_SECONDS` | `10` | HTTP timeout of one attempt |
+| `LEDGER_WEBHOOK_LEASE_SECONDS` | `60` | a claimed delivery is invisible to other workers this long |
+| `LEDGER_WEBHOOK_BATCH_SIZE` | `50` | deliveries claimed per poll and sent concurrently |
+| `LEDGER_WEBHOOK_MAX_PER_ENDPOINT` | `10` | fair share: most deliveries of one endpoint in a batch |
+| `LEDGER_WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` | `5` | consecutive failures that open an endpoint's circuit (0 turns the breaker off) |
+| `LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_SECONDS` | `30` | first cooldown of an open circuit; doubles after each failed probe |
+| `LEDGER_WEBHOOK_CIRCUIT_COOLDOWN_MAX_SECONDS` | `900` | cap on the cooldown |
+| `LEDGER_WEBHOOK_POLL_INTERVAL_SECONDS` | `1` | worker sleep when nothing is due |
+| `LEDGER_WEBHOOK_SECRET_GRACE_HOURS` | `24` | how long the previous secret keeps signing after a rotation |
+| `LEDGER_WEBHOOK_WORKER_METRICS_PORT` | `9101` | the worker's own `/metrics` port (0 turns it off) |
+| `LEDGER_RECONCILIATION_MAX_BYTES` | `10485760` | largest statement upload |
+| `LEDGER_RECONCILIATION_MAX_LINES` | `50000` | most lines in one statement |
+| `LEDGER_RECONCILIATION_WINDOW_DAYS` | `3` | default date window for amount matching |
+
+`PROMETHEUS_MULTIPROC_DIR` overrides the directory `ledger serve --workers N` uses for
+per-process metric files.
 
 ## Tests
 
@@ -479,8 +555,8 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-284 tests, all against real Postgres (the triggers, locks and constraints under test only
-exist there):
+335 tests (pytest cases, counting parametrized ones), run against real Postgres (the
+triggers, locks and constraints under test only exist there):
 
 | Suite | What it proves |
 |---|---|
@@ -501,6 +577,7 @@ exist there):
 | `test_reconciliation.py` | Against Postgres: balances (raw and adjusted), exceptions, normal-side signs, netting entries skipped, append-only runs/items, item shape `CHECK`, webhook payload equals API body, end-to-end Hypothesis property, API upload/list/items/report CSV, idempotent upload, size limit, CLI |
 | `test_metrics.py` | Counters apply only after commit (none on rollback, once for a retried transaction), retry/exhaustion counters, entries and volume, route-template labels, `unmatched` and 500 counting, replay scope without ids, queue gauges from Postgres, scrape survives a dead database, every worker outcome, reconciliation counters, **two processes merged into one scrape** |
 | `test_observability.py` | Every metric and label used by an alert, recording rule or dashboard panel is exported; every alert has a firing promtool test, a runbook section and a README row; the dashboard JSON matches its generator; every metric is documented |
+| `test_docs.py` | Every setting has a README row and a `.env.example` line with its real default (parsed the way pydantic-settings reads it); the alert count quoted here matches the rules file |
 | `test_webhook_e2e.py` | Real HTTP: API, outbox, worker and the reference receiver; a 503 retry, idempotent replay emits nothing, dedupe on redelivery, wrong secret gets 401 and stays queued |
 
 The double-spend test earned its keep: the first version of `transfer()` read both accounts
