@@ -127,7 +127,7 @@ Handoff notes between build runs (slot Dec 9-10 2026).
 - promtool: 20 rules, rule tests SUCCESS (Prometheus v3.5.0 image).
 - Smoke (incl. new circuit checks) passed locally against API (2 uvicorn workers), worker
   and receiver processes.
-- CI: see the run for this push (recorded below once checked).
+- CI green on e11407d (lint, test, promtool rules, compose-smoke incl. monitoring check).
 
 ## Next steps (Dec 10 10:40 PM run is the final polish)
 1. Final polish: README read-through, check CI green on all 4 jobs.
