@@ -132,8 +132,32 @@ Handoff notes between build runs (slot Dec 9-10 2026).
   `.env.example` line whose value parses (via pydantic) to the real default; the README's
   alert count matches the rules file. Mutation-checked (stale default, missing env line).
 
+### Improvement run (Dec 11, 3:20 AM): scoped API keys
+- The API had no authentication: anyone who could reach it could move money. Now every
+  `/v1` route needs `Authorization: Bearer ldgr_<public_id>_<secret>` with a scope:
+  `ledger:read|write`, `webhooks:read|write`, `reconciliation:read|write`,
+  `api_keys:manage` (`ledger.auth`, `api/deps.requires`, `api/keys.py`).
+- Migration 0005: `api_keys` (SHA-256 digest only, scopes array, expires/revoked/
+  last_used), and `idempotency_keys` gains `owner` in its primary key, so idempotency keys
+  are per API key (one client can neither collide with nor replay another's response).
+- 401 (one body for missing/malformed/unknown/revoked/expired, `WWW-Authenticate`) vs
+  403 `insufficient_scope`; auth runs before body validation; constant-time compare with a
+  dummy digest for unknown ids; `last_used_at` touched at most once per interval;
+  keys can only grant scopes their creator holds; `ledger_auth_failures_total{reason}`.
+- CLI `ledger api-keys create|list|revoke` (bootstraps the first key); API
+  `/v1/api-keys` (+ revoke) and `/v1/me`; OpenAPI shows the bearer scheme and
+  `x-required-scope` per operation; `LEDGER_AUTH_ENABLED=false` for local experiments.
+- `tests/test_auth.py` (29 cases) reads the OpenAPI document: every `/v1` operation must
+  declare a scope and answer 401 anonymously (mutation-checked by dropping one route's
+  scope). Note: FastAPI 0.166 nests included routers (`app.routes` has `_IncludedRouter`,
+  not `APIRoute`), so route introspection goes through the routers or the OpenAPI doc.
+- smoke.sh mints a key via `docker compose exec api ledger api-keys create` (or uses
+  `LEDGER_API_KEY`) and checks 401/403/revoke; bench scripts take `--api-key`.
+- Benchmark: auth costs ~12% keyed-transfer throughput (no key cache, so revocation is
+  immediate).
+
 ## Test status
-- 335 tests passing locally (`uv run pytest`, ~25 s), ruff + format + mypy strict clean.
+- 368 tests passing locally (`uv run pytest`, ~45 s), ruff + format + mypy strict clean.
 - promtool: 20 rules (6 recording, 14 alerts), rule tests SUCCESS (CI `rules` job).
 - Smoke passed in run 5 against API, worker and receiver; no runtime code changed since.
 - CI green on 82bc431 (lint, test, promtool rules, compose-smoke incl. monitoring check).
@@ -144,3 +168,5 @@ Slot finished (Dec 9-10). Ideas for later, not scheduled:
    remaining 1 s tail behind a slow endpoint's probe.
 2. Reconciliation "resolve" workflow as an append-only table (link an exception to the
    adjusting entry that settled it).
+3. Resource-level grants for API keys (restrict a key to some accounts), and an optional
+   1-2 s verified-key cache to win back the ~12% auth overhead.

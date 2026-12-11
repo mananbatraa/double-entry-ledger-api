@@ -7,11 +7,33 @@ WORKER_METRICS="${WORKER_METRICS:-http://localhost:9101/metrics}"
 # URL the *worker* uses to reach the receiver (inside the compose network by default).
 RECEIVER_HOOK_URL="${RECEIVER_HOOK_URL:-http://webhook-receiver:9000/hook}"
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
-post() { curl -fsS -X POST "$API$1" -H 'content-type: application/json' "${@:3}" -d "$2"; }
+post() { curl -fsS "${AUTH[@]}" -X POST "$API$1" -H 'content-type: application/json' "${@:3}" -d "$2"; }
 field() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
 
 for _ in $(seq 1 60); do curl -fsS "$API/readyz" >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS "$API/readyz" >/dev/null || fail "API not ready"
+
+# Every /v1 route needs an API key. Without LEDGER_API_KEY, mint an all-scopes key with the
+# CLI inside the compose stack (the only way to create the first key).
+if [ -z "${LEDGER_API_KEY:-}" ]; then
+  LEDGER_API_KEY=$(docker compose exec -T api ledger api-keys create --name "smoke-$(date +%s)" --scope all -q) \
+    || fail "could not create an API key"
+fi
+AUTH=(-H "Authorization: Bearer $LEDGER_API_KEY")
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+[ "$(status "$API/v1/accounts")" = 401 ] || fail "request without a key should be 401"
+[ "$(status -H 'Authorization: Bearer ldgr_000000000000_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' "$API/v1/accounts")" = 401 ] \
+  || fail "unknown key should be 401"
+reader=$(curl -fsS "${AUTH[@]}" -X POST "$API/v1/api-keys" -H 'content-type: application/json' \
+  -d '{"name":"smoke-reader","scopes":["ledger:read"]}')
+reader_key=$(echo "$reader" | python3 -c "import json,sys; print(json.load(sys.stdin)['key'])")
+[ "$(status -H "Authorization: Bearer $reader_key" "$API/v1/accounts")" = 200 ] || fail "reader key should read"
+[ "$(status -X POST -H "Authorization: Bearer $reader_key" -H 'content-type: application/json' \
+  -d '{"source_account_id":"00000000-0000-0000-0000-000000000000","destination_account_id":"00000000-0000-0000-0000-000000000001","amount":1}' \
+  "$API/v1/transfers")" = 403 ] || fail "reader key must not move money"
+reader_id=$(echo "$reader" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+curl -fsS "${AUTH[@]}" -X POST "$API/v1/api-keys/$reader_id/revoke" >/dev/null
+[ "$(status -H "Authorization: Bearer $reader_key" "$API/v1/accounts")" = 401 ] || fail "revoked key should be 401"
 
 run=$(date +%s%N)
 endpoint=$(post /v1/webhook-endpoints "{\"url\":\"$RECEIVER_HOOK_URL\",\"event_types\":[\"entry.posted\"]}")
@@ -32,16 +54,16 @@ first=$(post /v1/transfers "$body" -H "Idempotency-Key: t-$run" | field "['id']"
 second=$(post /v1/transfers "$body" -H "Idempotency-Key: t-$run" | field "['id']")
 [ "$first" = "$second" ] || fail "idempotent replay returned a different entry"
 
-[ "$(curl -fsS "$API/v1/accounts/$alice" | field "['balance']")" = 7500 ] || fail "alice balance"
-[ "$(curl -fsS "$API/v1/accounts/$bob" | field "['balance']")" = 2500 ] || fail "bob balance"
+[ "$(curl -fsS "${AUTH[@]}" "$API/v1/accounts/$alice" | field "['balance']")" = 7500 ] || fail "alice balance"
+[ "$(curl -fsS "${AUTH[@]}" "$API/v1/accounts/$bob" | field "['balance']")" = 2500 ] || fail "bob balance"
 
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/v1/transfers" \
+code=$(curl -s "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$API/v1/transfers" \
   -H 'content-type: application/json' -H "Idempotency-Key: big-$run" \
   -d "{\"source_account_id\":\"$bob\",\"destination_account_id\":\"$alice\",\"amount\":999999}")
 [ "$code" = 422 ] || fail "overdraft should be 422, got $code"
 
-[ "$(curl -fsS "$API/v1/reports/trial-balance" | field "['balanced']")" = True ] || fail "trial balance"
-[ "$(curl -fsS "$API/v1/reports/integrity" | field "['ok']")" = True ] || fail "integrity"
+[ "$(curl -fsS "${AUTH[@]}" "$API/v1/reports/trial-balance" | field "['balanced']")" = True ] || fail "trial balance"
+[ "$(curl -fsS "${AUTH[@]}" "$API/v1/reports/integrity" | field "['ok']")" = True ] || fail "integrity"
 # The transfer's entry.posted event reaches the receiver, signed, despite its first 503.
 for _ in $(seq 1 30); do
   got=$(curl -fsS "$RECEIVER/received" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(e['data_id']=='$first' for e in d['events']))")
@@ -50,21 +72,21 @@ for _ in $(seq 1 30); do
 done
 [ "$got" = 1 ] || fail "webhook for transfer $first not received: $(curl -fsS "$RECEIVER/received")"
 # The success after the receiver's 503 closed the failure streak (no circuit tripped).
-state=$(curl -fsS "$API/v1/webhook-endpoints/$endpoint_id" | field "['circuit']['state']")
+state=$(curl -fsS "${AUTH[@]}" "$API/v1/webhook-endpoints/$endpoint_id" | field "['circuit']['state']")
 [ "$state" = closed ] || fail "endpoint circuit should be closed, got $state"
 # Reconciliation: a bank statement for the cash account matches the deposit; an extra
 # bank fee shows up as an exception and is listed in the CSV report.
 today=$(date -u +%F)
 stmt=$(mktemp)
 printf 'date,amount,reference,description\n%s,100.00,,deposit\n' "$today" >"$stmt"
-recon=$(curl -fsS -X POST "$API/v1/accounts/$cash/reconciliations" \
+recon=$(curl -fsS "${AUTH[@]}" -X POST "$API/v1/accounts/$cash/reconciliations" \
   -F "statement=@$stmt;type=text/csv" -F closing_balance=10000)
 [ "$(echo "$recon" | field "['status']")" = reconciled ] || fail "reconciliation: $recon"
 printf '%s,-2.50,,bank fee\n' "$today" >>"$stmt"
-recon=$(curl -fsS -X POST "$API/v1/accounts/$cash/reconciliations" -F "statement=@$stmt;type=text/csv")
+recon=$(curl -fsS "${AUTH[@]}" -X POST "$API/v1/accounts/$cash/reconciliations" -F "statement=@$stmt;type=text/csv")
 [ "$(echo "$recon" | field "['statement_only']")" = 1 ] || fail "reconciliation exception: $recon"
 rid=$(echo "$recon" | field "['id']")
-curl -fsS "$API/v1/reconciliations/$rid/report.csv?exceptions_only=true" | grep -q 'statement_only' \
+curl -fsS "${AUTH[@]}" "$API/v1/reconciliations/$rid/report.csv?exceptions_only=true" | grep -q 'statement_only' \
   || fail "reconciliation report"
 rm -f "$stmt"
 # Metrics: the API reports what it just did (merged across its worker processes) and the
@@ -79,6 +101,8 @@ has '^ledger_state_scrape_success 1'
 has '^ledger_webhook_pending_deliveries '
 has '^ledger_webhook_open_circuits 0'
 has '^ledger_webhook_held_deliveries 0'
+has '^ledger_auth_failures_total\{reason="insufficient_scope"\} [1-9]'
+has '^ledger_auth_failures_total\{reason="revoked"\} [1-9]'
 curl -fsS "$WORKER_METRICS" | grep -Eq '^ledger_webhook_attempts_total\{outcome="success"\} [1-9]' \
   || fail "worker metrics: no successful attempts"
 echo "smoke OK"
