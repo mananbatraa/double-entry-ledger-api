@@ -136,7 +136,7 @@ Handoff notes between build runs (slot Dec 9-10 2026).
 - 335 tests passing locally (`uv run pytest`, ~25 s), ruff + format + mypy strict clean.
 - promtool: 20 rules (6 recording, 14 alerts), rule tests SUCCESS (CI `rules` job).
 - Smoke passed in run 5 against API, worker and receiver; no runtime code changed since.
-- CI: see the commit after this one for the final run's status.
+- CI green on 82bc431 (lint, test, promtool rules, compose-smoke incl. monitoring check).
 
 ## Next steps
 Slot finished (Dec 9-10). Ideas for later, not scheduled:
