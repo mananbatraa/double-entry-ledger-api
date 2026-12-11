@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     #: Serve Prometheus metrics at /metrics and count requests.
     metrics_enabled: bool = True
+    #: Require an API key (``Authorization: Bearer ...``) on every /v1 route. Turning it
+    #: off makes every request an all-scopes anonymous caller: local experiments only.
+    auth_enabled: bool = True
+    #: last_used_at on an API key is refreshed at most this often (one UPDATE per key per
+    #: interval instead of one per request).
+    api_key_touch_interval_seconds: int = Field(default=60, ge=1)
 
     # Webhooks ---------------------------------------------------------------------
     #: Allow plain-http endpoint URLs (local development and tests only).

@@ -16,6 +16,7 @@ from ledger.config import Settings
 from ledger.db import Database
 from ledger.webhooks.receiver import Server, State, make_handler
 from ledger.webhooks.worker import Worker, make_client
+from tests.conftest import bearer, make_key
 from tests.webhook_helpers import drain
 
 
@@ -37,7 +38,7 @@ def received(base: str) -> dict[str, Any]:
 def test_api_to_receiver(settings: Settings, db: Database, receiver: tuple[str, State]) -> None:
     base, state = receiver
     local = settings.model_copy(update={"webhook_allow_http": True})
-    with TestClient(create_app(local, db)) as api:
+    with TestClient(create_app(local, db), headers=bearer(make_key(db))) as api:
         ep = api.post("/v1/webhook-endpoints", json={"url": f"{base}/hook"}).json()
         state.secret = ep["secret"]
         accts = [

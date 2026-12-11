@@ -13,7 +13,15 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from ledger.api.deps import DB, IdempotencyKey, decode_cursor, encode_cursor, run_idempotent
+from ledger.api.deps import (
+    DB,
+    CurrentPrincipal,
+    IdempotencyKey,
+    decode_cursor,
+    encode_cursor,
+    requires,
+    run_idempotent,
+)
 from ledger.api.routes import ERRORS, Limit, _limit
 from ledger.api.schemas import (
     Page,
@@ -61,12 +69,16 @@ async def _read_limited(upload: UploadFile, limit: int) -> bytes:
 
 
 @router.post(
-    "/accounts/{account_id}/reconciliations", status_code=201, response_model=ReconciliationOut
+    "/accounts/{account_id}/reconciliations",
+    status_code=201,
+    response_model=ReconciliationOut,
+    dependencies=[requires("reconciliation:write")],
 )
 async def create_reconciliation(
     request: Request,
     account_id: uuid.UUID,
     db: DB,
+    principal: CurrentPrincipal,
     statement: Annotated[UploadFile, File(description="Statement CSV (UTF-8, header row)")],
     date_window_days: Annotated[int | None, Form(ge=0, le=rec.MAX_WINDOW_DAYS)] = None,
     period_start: Annotated[dt.date | None, Form()] = None,
@@ -122,11 +134,16 @@ async def create_reconciliation(
         key=key,
         body=body,
         operation=op,
+        principal=principal,
         require_key=False,
     )
 
 
-@router.get("/accounts/{account_id}/reconciliations", response_model=Page[ReconciliationOut])
+@router.get(
+    "/accounts/{account_id}/reconciliations",
+    response_model=Page[ReconciliationOut],
+    dependencies=[requires("reconciliation:read")],
+)
 def list_reconciliations(
     request: Request, account_id: uuid.UUID, db: DB, limit: Limit = 50, cursor: str | None = None
 ) -> Page[ReconciliationOut]:
@@ -142,13 +159,21 @@ def list_reconciliations(
     )
 
 
-@router.get("/reconciliations/{run_id}", response_model=ReconciliationOut)
+@router.get(
+    "/reconciliations/{run_id}",
+    response_model=ReconciliationOut,
+    dependencies=[requires("reconciliation:read")],
+)
 def get_reconciliation(run_id: uuid.UUID, db: DB) -> ReconciliationOut:
     with db.session() as s:
         return ReconciliationOut.of(rec.get_run(s, run_id))
 
 
-@router.get("/reconciliations/{run_id}/items", response_model=Page[ReconciliationItemOut])
+@router.get(
+    "/reconciliations/{run_id}/items",
+    response_model=Page[ReconciliationItemOut],
+    dependencies=[requires("reconciliation:read")],
+)
 def list_reconciliation_items(
     request: Request,
     run_id: uuid.UUID,
@@ -177,6 +202,7 @@ def list_reconciliation_items(
     "/reconciliations/{run_id}/report.csv",
     response_class=Response,
     responses={200: {"content": {"text/csv": {}}}},
+    dependencies=[requires("reconciliation:read")],
 )
 def reconciliation_report(
     run_id: uuid.UUID,

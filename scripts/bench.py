@@ -1,11 +1,14 @@
 """HTTP load benchmark: keyed transfers between wallets, low vs high contention.
 
-uv run python scripts/bench.py --api http://localhost:8000 --requests 2000 --concurrency 16
+LEDGER_API_KEY=ldgr_... uv run python scripts/bench.py --api http://localhost:8000 \
+    --requests 2000 --concurrency 16
+(create a key with `ledger api-keys create --name bench --scope all -q`)
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import statistics
 import time
@@ -13,6 +16,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+
+AUTH: dict[str, str] = {}
 
 
 def setup(c: httpx.Client, wallets: int, run: str) -> list[str]:
@@ -42,7 +47,7 @@ def setup(c: httpx.Client, wallets: int, run: str) -> list[str]:
 
 def run(api: str, wallets: int, requests: int, concurrency: int) -> dict[str, float]:
     label = uuid.uuid4().hex[:6]
-    with httpx.Client(base_url=api, timeout=30) as c:
+    with httpx.Client(base_url=api, timeout=30, headers=AUTH) as c:
         ids = setup(c, wallets, label)
     latencies: list[float] = []
     errors = 0
@@ -62,7 +67,7 @@ def run(api: str, wallets: int, requests: int, concurrency: int) -> dict[str, fl
             errors += 1
 
     limits = httpx.Limits(max_connections=concurrency)
-    with httpx.Client(base_url=api, timeout=30, limits=limits) as client:
+    with httpx.Client(base_url=api, timeout=30, limits=limits, headers=AUTH) as client:
         start = time.perf_counter()
         with ThreadPoolExecutor(concurrency) as pool:
             list(pool.map(one, range(requests)))
@@ -82,7 +87,9 @@ def main() -> None:
     ap.add_argument("--api", default="http://localhost:8000")
     ap.add_argument("--requests", type=int, default=2000)
     ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--api-key", default=os.environ.get("LEDGER_API_KEY", ""))
     args = ap.parse_args()
+    AUTH["Authorization"] = f"Bearer {args.api_key}"
     print("| wallets | transfers/s | p50 ms | p99 ms | errors |")
     print("|---:|---:|---:|---:|---:|")
     for wallets in (1000, 10, 2):

@@ -20,6 +20,7 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -142,6 +143,9 @@ class Posting(Base):
 class IdempotencyRecord(Base):
     __tablename__ = "idempotency_keys"
 
+    #: The API key that sent the request ("" when auth is off): keys are per caller, so
+    #: one client can neither collide with nor replay another client's response.
+    owner: Mapped[str] = mapped_column(String(64), primary_key=True, server_default="")
     scope: Mapped[str] = mapped_column(String(200), primary_key=True)
     key: Mapped[str] = mapped_column(String(255), primary_key=True)
     request_hash: Mapped[str] = mapped_column(String(64))
@@ -150,6 +154,31 @@ class IdempotencyRecord(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+
+
+class ApiKey(Base):
+    """A client credential. Only a SHA-256 digest of the secret is stored; the full key
+    (``ldgr_<public_id>_<secret>``) is shown once, at creation."""
+
+    __tablename__ = "api_keys"
+    __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012
+    __table_args__ = (
+        CheckConstraint("cardinality(scopes) > 0", name="ck_api_keys_scopes"),
+        CheckConstraint("public_id ~ '^[0-9a-f]{12}$'", name="ck_api_keys_public_id"),
+        CheckConstraint("octet_length(secret_sha256) = 32", name="ck_api_keys_digest"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    public_id: Mapped[str] = mapped_column(String(12), unique=True)
+    secret_sha256: Mapped[bytes] = mapped_column(LargeBinary)
+    name: Mapped[str] = mapped_column(String(200))
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 # --------------------------------------------------------------------------- webhooks
