@@ -62,6 +62,12 @@ HTTP_REQUESTS = Counter(
     "HTTP requests handled, by route template and status code.",
     ["method", "route", "status"],
 )
+AUTH_FAILURES = Counter(
+    "ledger_auth_failures_total",
+    "Requests refused by authentication or authorization, by reason (missing, malformed, "
+    "unknown, revoked, expired, insufficient_scope).",
+    ["reason"],
+)
 HTTP_LATENCY = Histogram(
     "ledger_http_request_duration_seconds",
     "HTTP request latency, by route template.",

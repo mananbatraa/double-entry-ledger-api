@@ -12,7 +12,8 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from ledger import metrics
-from ledger.api import reconciliations, webhooks
+from ledger.api import keys, reconciliations, webhooks
+from ledger.api.deps import document_scopes
 from ledger.api.routes import health, router
 from ledger.config import Settings, get_settings
 from ledger.db import Database, is_retryable, sqlstate
@@ -36,7 +37,9 @@ def _problem(status: int, code: str, title: str, detail: str, **extra: Any) -> J
 
 async def _ledger_error(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, LedgerError)
-    return _problem(exc.status_code, exc.code, exc.title, exc.detail, **exc.extra)
+    response = _problem(exc.status_code, exc.code, exc.title, exc.detail, **exc.extra)
+    response.headers.update(getattr(exc, "headers", {}))
+    return response
 
 
 async def _integrity_error(_: Request, exc: Exception) -> JSONResponse:
@@ -61,6 +64,11 @@ async def _db_error(_: Request, exc: Exception) -> JSONResponse:
     return _problem(500, "database_error", "Database error", "an internal database error occurred")
 
 
+# Before any app includes the routers: FastAPI builds its route table from these objects.
+for _router in (router, webhooks.router, reconciliations.router, keys.router):
+    document_scopes(_router)
+
+
 def create_app(settings: Settings | None = None, db: Database | None = None) -> FastAPI:
     settings = settings or get_settings()
     logging.basicConfig(level=settings.log_level)
@@ -81,7 +89,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         description=(
             "Balanced journal entries, immutable postings, concurrency-safe balances, "
             "idempotency keys, signed webhooks and statement reconciliation. "
-            "Amounts are integers in minor units."
+            "Amounts are integers in minor units. Every /v1 route needs an API key "
+            "(`Authorization: Bearer ldgr_...`) holding the scope the route lists."
         ),
         lifespan=lifespan,
     )
@@ -95,6 +104,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.include_router(router)
     app.include_router(webhooks.router)
     app.include_router(reconciliations.router)
+    app.include_router(keys.router)
     if settings.metrics_enabled:
         app.add_middleware(metrics.HttpMetrics)
 

@@ -11,6 +11,7 @@ import argparse
 import csv
 import datetime as dt
 import io
+import os
 import random
 import time
 import uuid
@@ -109,6 +110,7 @@ def main() -> None:
     p.add_argument("--entries", type=int, default=5000)
     p.add_argument("--window", type=int, default=3)
     p.add_argument("--pure", type=int, default=50_000, help="lines for the pure matcher run")
+    p.add_argument("--api-key", default=os.environ.get("LEDGER_API_KEY", ""))
     args = p.parse_args()
     random.seed(7)
 
@@ -116,7 +118,9 @@ def main() -> None:
     print(f"pure matcher: {args.pure} lines in {took * 1000:.0f} ms ({args.pure / took:,.0f}/s)")
 
     run = uuid.uuid4().hex[:6]
-    with httpx.Client(base_url=args.api, timeout=300) as c:
+    with httpx.Client(
+        base_url=args.api, timeout=300, headers={"Authorization": f"Bearer {args.api_key}"}
+    ) as c:
         t = time.perf_counter()
         bank, booked = book(c, args.entries, run, days=28)
         print(f"booked {len(booked)} entries in {time.perf_counter() - t:.1f} s")

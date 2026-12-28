@@ -11,14 +11,15 @@ written by a transactional outbox. A **reconciliation** job matches external ban
 processor statements (CSV) against the ledger and records every exception.
 
 > Status: feature-complete for this build: core ledger, idempotency, signed webhooks with
-> per-endpoint fairness and circuit breakers, statement reconciliation, and Prometheus
-> metrics with tested alert rules and a Grafana dashboard. Build notes in
+> per-endpoint fairness and circuit breakers, statement reconciliation, Prometheus
+> metrics with tested alert rules and a Grafana dashboard, and scoped API keys. Build notes in
 > [PROGRESS.md](PROGRESS.md).
 
 ## Highlights
 
 | Concern | How it is handled |
 |---|---|
+| Who may move money | Every `/v1` route needs a scoped API key (`ledger:read`, `ledger:write`, `webhooks:*`, `reconciliation:*`, `api_keys:manage`); only a SHA-256 digest is stored, revocation is immediate, and idempotency keys are namespaced per API key |
 | Entries must balance | Validated in Python **and** by a deferred Postgres constraint trigger checked at `COMMIT`, per currency |
 | History is immutable | `UPDATE`/`DELETE` on `journal_entries` and `postings` are rejected by triggers; corrections are **reversal entries** |
 | Concurrent balance updates | Touched account rows are locked `FOR UPDATE` in ascending id order (no deadlocks), plus a `CHECK` constraint that forbids overdraft |
@@ -35,8 +36,9 @@ processor statements (CSV) against the ledger and records every exception.
 
 ```mermaid
 flowchart LR
-    client([Client]) -->|HTTP + Idempotency-Key| api[FastAPI routes]
-    api --> idem[Idempotency executor]
+    client([Client]) -->|HTTP + API key<br/>+ Idempotency-Key| authn[API key + scope check]
+    authn --> api[FastAPI routes]
+    api --> idem[Idempotency executor<br/>keys per API key]
     idem -->|one transaction| svc[Ledger service]
     svc --> domain[Pure domain rules<br/>balanced per currency]
     svc -->|SELECT ... FOR UPDATE<br/>ordered by id| pg[(Postgres)]
@@ -47,7 +49,7 @@ flowchart LR
         fk[FK: posting currency = account currency]
     end
     pg --- pg_guards
-    cli[ledger CLI<br/>migrate / verify / purge] --> pg
+    cli[ledger CLI<br/>migrate / verify / purge / api-keys] --> pg
     svc -->|same transaction| outbox[(webhook_events +<br/>webhook_deliveries)]
     outbox --- pg
     worker[webhooks-worker xN<br/>FOR UPDATE SKIP LOCKED] -->|claim with lease| outbox
@@ -183,6 +185,9 @@ sequenceDiagram
 
 ## API
 
+Every `/v1` route needs an API key (see [Authentication](#authentication)); the scope
+column says which. `/healthz`, `/readyz`, `/metrics` and `/docs` are open.
+
 | Method | Path | Notes |
 |---|---|---|
 | `POST` | `/v1/accounts` | `Idempotency-Key` optional (the code is unique anyway) |
@@ -209,6 +214,10 @@ sequenceDiagram
 | `GET` | `/v1/reconciliations/{id}` | run summary: counts, totals, raw and boundary-adjusted balances, `status` |
 | `GET` | `/v1/reconciliations/{id}/items?kind=` | matched pairs and exceptions, filter by kind (repeatable) |
 | `GET` | `/v1/reconciliations/{id}/report.csv?exceptions_only=` | every item as CSV for a spreadsheet |
+| `POST` | `/v1/api-keys` | `{name, scopes, expires_at?}`; response has the `key`, shown only here; `api_keys:manage` |
+| `GET` | `/v1/api-keys[/{id}]` | list or read keys (never their secrets); `api_keys:manage` |
+| `POST` | `/v1/api-keys/{id}/revoke` | revoke at once; `api_keys:manage` |
+| `GET` | `/v1/me` | the calling key and its scopes (any valid key) |
 | `GET` | `/healthz`, `/readyz` | liveness, DB readiness |
 
 Interactive docs at `/docs`. Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)
@@ -224,17 +233,60 @@ Interactive docs at `/docs`. Errors are [RFC 9457](https://www.rfc-editor.org/rf
 }
 ```
 
+### Authentication
+
+Clients send `Authorization: Bearer <key>`. A key looks like
+`ldgr_3f9c0a1b2c4d_<43 random url-safe chars>`: a fixed prefix that secret scanners can
+match, a 12-hex-char public id that finds the row, and 256 random bits.
+
+| Scope | Grants |
+|---|---|
+| `ledger:read` | accounts, balances, postings, entries, reports, the event log |
+| `ledger:write` | create accounts; post entries, transfers and reversals |
+| `webhooks:read` / `webhooks:write` | read endpoints and deliveries / create, change, rotate, ping, reset, redeliver |
+| `reconciliation:read` / `reconciliation:write` | read runs, items, reports / upload statements |
+| `api_keys:manage` | create, list and revoke keys, only with scopes the caller holds itself |
+
+- **No key or a bad key: `401`** with `WWW-Authenticate: Bearer`, and the same body for a
+  missing, malformed, unknown, wrong-secret, revoked or expired key. **Wrong scope: `403`**
+  `insufficient_scope` naming the scope needed. Authentication runs before body
+  validation, so an anonymous caller learns nothing about request schemas.
+- **Only `sha256(secret)` is stored**, compared in constant time; an unknown public id
+  still pays for a comparison. The plaintext is printed once, at creation.
+- **Idempotency keys belong to the API key that sent them** (`(owner, scope, key)` primary
+  key): two clients that both pick `Idempotency-Key: 1` neither collide nor see each
+  other's stored responses.
+- **Revocation takes effect on the next request** (no cache). `last_used_at` is refreshed
+  at most once a minute per key (a conditional `UPDATE`), so finding unused keys costs no
+  write per request.
+- The first key comes from the CLI, which talks to the database directly:
+
+```bash
+ledger api-keys create --name ops --scope all            # prints the key once
+ledger api-keys create --name reporting --scope ledger:read --expires-in-days 90 -q
+ledger api-keys list                                     # never shows secrets
+ledger api-keys revoke 3f9c0a1b2c4d                      # by public id or id
+```
+
+`LEDGER_AUTH_ENABLED=false` turns authentication off (every caller gets every scope) for
+local experiments only. `tests/test_auth.py` reads the OpenAPI document and checks that
+every `/v1` operation declares a scope (reads `:read`, writes `:write`) and actually
+answers `401` without a key, so a new route cannot ship unprotected.
+
 ### Example
 
 ```bash
+export KEY=$(docker compose exec -T api ledger api-keys create --name demo --scope all -q)
+H="Authorization: Bearer $KEY"
+
 # chart of accounts
-curl -s localhost:8000/v1/accounts -H 'content-type: application/json' \
+curl -s localhost:8000/v1/accounts -H "$H" -H 'content-type: application/json' \
   -d '{"code":"assets:bank","name":"Bank","type":"asset","currency":"USD"}'
-curl -s localhost:8000/v1/accounts -H 'content-type: application/json' \
+curl -s localhost:8000/v1/accounts -H "$H" -H 'content-type: application/json' \
   -d '{"code":"customer:42:wallet","name":"Wallet 42","type":"liability","currency":"USD"}'
 
 # customer deposit of $100.00: bank (asset) debit, wallet (liability) credit
-curl -s localhost:8000/v1/entries -H 'content-type: application/json' \
+curl -s localhost:8000/v1/entries -H "$H" -H 'content-type: application/json' \
   -H 'Idempotency-Key: deposit-8f3a' \
   -d '{"description":"card deposit","external_ref":"ch_123","postings":[
         {"account_id":"<bank>","direction":"debit","amount":10000,"currency":"USD"},
@@ -432,6 +484,7 @@ or disable the broken endpoint (see the [runbook](docs/runbook.md#ledgerwebhookb
 | `ledger_volume_minor_units_total` | counter | `currency` | on commit (sum of debits) |
 | `ledger_events_total` | counter | `type` | on commit (outbox writes) |
 | `ledger_idempotent_replays_total` | counter | `scope` (ids replaced by `{id}`) | idempotency executor |
+| `ledger_auth_failures_total` | counter | `reason` (missing, malformed, unknown, revoked, expired, insufficient_scope) | API key check |
 | `ledger_tx_retries_total`, `ledger_tx_retries_exhausted_total` | counter | `sqlstate` | transaction runner |
 | `ledger_reconciliations_total` | counter | `status` | on commit |
 | `ledger_reconciliation_items_total` | counter | `kind` | on commit |
@@ -497,8 +550,8 @@ evaluates on the live stack (`scripts/monitoring-check.sh`).
 ```bash
 docker compose up --build          # Postgres, migrations, API on :8000, webhook worker,
                                    # reference receiver on :9000
-./scripts/smoke.sh                 # end-to-end check incl. a signed webhook (after a 503 retry)
-                                   # and a statement reconciliation
+./scripts/smoke.sh                 # end-to-end check: API keys (401/403/revoke), a signed
+                                   # webhook (after a 503 retry), a statement reconciliation
 docker compose exec api ledger verify
 ```
 
@@ -508,6 +561,7 @@ Locally with [uv](https://docs.astral.sh/uv/):
 uv sync
 export LEDGER_DATABASE_URL=postgresql+psycopg://ledger:ledger@localhost:5432/ledger
 uv run ledger migrate
+uv run ledger api-keys create --name dev --scope all   # keep the printed key
 uv run ledger serve --port 8000
 uv run ledger webhooks-worker       # in another shell; --once processes one batch
 ```
@@ -526,6 +580,8 @@ setting with its real default.
 | `LEDGER_MAX_PAGE_SIZE` | `200` | largest page a list endpoint returns |
 | `LEDGER_LOG_LEVEL` | `INFO` | log level |
 | `LEDGER_METRICS_ENABLED` | `true` | serve `/metrics` on the API and count requests |
+| `LEDGER_AUTH_ENABLED` | `true` | require an API key on every `/v1` route (`false`: local experiments only) |
+| `LEDGER_API_KEY_TOUCH_INTERVAL_SECONDS` | `60` | `last_used_at` on a key is refreshed at most this often |
 | `LEDGER_WEBHOOK_ALLOW_HTTP` | `false` | accept plain `http` endpoint URLs (development only) |
 | `LEDGER_WEBHOOK_MAX_ATTEMPTS` | `8` | attempts per delivery before it is `dead` |
 | `LEDGER_WEBHOOK_BACKOFF_BASE_SECONDS` | `5` | retry n waits about `base * 2^(n-1)` (half jittered) |
@@ -555,7 +611,7 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-335 tests (pytest cases, counting parametrized ones), run against real Postgres (the
+368 tests (pytest cases, counting parametrized ones), run against real Postgres (the
 triggers, locks and constraints under test only exist there):
 
 | Suite | What it proves |
@@ -563,6 +619,7 @@ triggers, locks and constraints under test only exist there):
 | `test_domain.py` | Hypothesis: constructed balanced entries always validate; perturbing any amount always unbalances; a reversal is balanced and exactly cancels |
 | `test_properties.py` | Model-based Hypothesis test: random sequences of multi-leg entries and reversals against Postgres agree with an in-memory model after **every** step; trial balance always zero; historical balance equals current |
 | `test_concurrency.py` | 16 threads x 40 random multi-leg entries in random leg order: no overdraft, money conserved, no deadlock escapes; 30 threads racing to spend one balance: exactly one wins |
+| `test_auth.py` | Every `/v1` operation in the OpenAPI document declares a scope and **answers 401 without a key** (mutation-checked); missing/malformed/unknown/wrong-secret/revoked/expired keys all `401` with one body; `403` per scope; auth before body validation; idempotency keys per API key; keys only grant scopes their creator holds; only the digest is stored; `last_used_at` throttling; CLI create/list/revoke |
 | `test_idempotency.py` | Replays, key reuse rejected, failures not cached, **20 concurrent duplicates move money exactly once** |
 | `test_db_guards.py` | Raw SQL cannot update/delete journal rows, insert an unbalanced entry, post in the wrong currency or overdraw |
 | `test_api.py`, `test_ledger_service.py` | Routes, status codes, problem+json, pagination, reversals, `as_of` balances |
@@ -606,6 +663,21 @@ event and delivery rows inside each transfer's transaction costs about 3% throug
 | 1000 | 401 | 388 |
 | 10 | 262 | 254 |
 | 2 | 204 | 185 |
+
+**API key overhead** (same benchmark, 3,000 keyed transfers, 1,000 wallets, worker
+stopped; a later day on a slower VM, so compare the columns, not with the tables above):
+runs alternated between `LEDGER_AUTH_ENABLED=false` and `true`, two each. Authentication
+adds one short transaction (indexed `SELECT` on `api_keys`) per request.
+
+| auth | transfers/s (run 1, run 2) | p50 ms | p99 ms |
+|---|---:|---:|---:|
+| off | 233, 247 | 42.8, 40.9 | 201, 192 |
+| on | 200, 224 | 34.5, 42.9 | 267, 218 |
+
+About **12% throughput** (240 -> 212/s mean) on the cheapest write path, with the API,
+Postgres and the load generator sharing 4 vCPUs; the price of revocation taking effect on
+the very next request. A short-TTL cache of verified keys would win most of it back if a
+revocation delay of a second or two were acceptable.
 
 **Worker throughput** (`scripts/bench_webhooks.py`: 10,000 queued events, reference
 receiver on localhost, batch 50): one worker drains **466 deliveries/s** (claim tx, 50
@@ -658,6 +730,12 @@ alone handles 50,000 lines in 171 ms.
   transaction makes concurrent duplicates block on the unique index and then replay, giving
   exactly-once without a separate lock service. Only successes are stored, so a client can
   retry a request that failed validation.
+- **API keys with a fast digest, looked up per request.** Keys are 256-bit random, so
+  SHA-256 is enough (bcrypt/argon2 exist to slow guessing of low-entropy passwords) and
+  keeps authentication to one indexed `SELECT`. No in-process key cache: a revoked key
+  must stop moving money on the next request, not after a TTL. Measured cost on the
+  benchmark below: about 12% of keyed-transfer throughput on a 4-vCPU VM that also runs
+  Postgres (see Benchmarks).
 - **Reversals, not edits.** A mistaken entry is undone by its mirror image, linked through
   a unique `reverses_entry_id`, which also blocks double reversal at the database level.
 - **Integers in minor units** everywhere; `bigint` overflow is checked before writing.
@@ -694,7 +772,8 @@ alone handles 50,000 lines in 171 ms.
 src/ledger/
   domain.py          pure double-entry rules (property-tested)
   services/ledger.py accounts, entries, transfers, reversals, reports
-  idempotency.py     exactly-once execution of keyed requests
+  idempotency.py     exactly-once execution of keyed requests (per API key)
+  auth.py            API keys: generation, digest, scopes, authenticate
   reconciliation/    statement.py (CSV parser), matching.py (pure 3-pass matcher),
                      service.py (snapshot read, persist run + items)
   webhooks/          signing.py (HMAC), service.py (endpoints, outbox), worker.py
@@ -703,7 +782,7 @@ src/ledger/
   db.py              engine, sessions, retrying transaction runner
   models.py          SQLAlchemy models
   api/               FastAPI app, routes, schemas, problem+json errors
-  cli.py             ledger serve | migrate | verify | purge-idempotency-keys | webhooks-worker | reconcile
+  cli.py             ledger serve | migrate | verify | purge-idempotency-keys | webhooks-worker | reconcile | api-keys
 migrations/          Alembic (schema + triggers)
 deploy/prometheus/   prometheus.yml, rules/ledger.yml, tests/ledger.test.yml (promtool)
 deploy/grafana/      provisioning + generated dashboard (scripts/gen_dashboard.py)

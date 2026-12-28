@@ -11,7 +11,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ledger.api.deps import DB, IdempotencyKey, decode_cursor, encode_cursor, run_idempotent
+from ledger.api.deps import (
+    DB,
+    CurrentPrincipal,
+    IdempotencyKey,
+    decode_cursor,
+    encode_cursor,
+    requires,
+    run_idempotent,
+)
 from ledger.api.schemas import (
     AccountCreate,
     AccountOut,
@@ -62,8 +70,16 @@ def readyz(db: DB) -> dict[str, str]:
 # --------------------------------------------------------------------------- accounts
 
 
-@router.post("/accounts", status_code=201, response_model=AccountOut, tags=["accounts"])
-def create_account(body: AccountCreate, db: DB, key: IdempotencyKey = None) -> JSONResponse:
+@router.post(
+    "/accounts",
+    status_code=201,
+    response_model=AccountOut,
+    tags=["accounts"],
+    dependencies=[requires("ledger:write")],
+)
+def create_account(
+    body: AccountCreate, db: DB, principal: CurrentPrincipal, key: IdempotencyKey = None
+) -> JSONResponse:
     def op(s: Session) -> tuple[int, dict[str, Any]]:
         a = svc.create_account(
             s,
@@ -79,11 +95,22 @@ def create_account(body: AccountCreate, db: DB, key: IdempotencyKey = None) -> J
         return 201, AccountOut.of(a).model_dump(mode="json")
 
     return run_idempotent(
-        db, scope="POST /v1/accounts", key=key, body=body, operation=op, require_key=False
+        db,
+        scope="POST /v1/accounts",
+        key=key,
+        body=body,
+        operation=op,
+        principal=principal,
+        require_key=False,
     )
 
 
-@router.get("/accounts", response_model=Page[AccountOut], tags=["accounts"])
+@router.get(
+    "/accounts",
+    response_model=Page[AccountOut],
+    tags=["accounts"],
+    dependencies=[requires("ledger:read")],
+)
 def list_accounts(
     request: Request,
     db: DB,
@@ -104,19 +131,34 @@ def list_accounts(
     )
 
 
-@router.get("/accounts/by-code/{code:path}", response_model=AccountOut, tags=["accounts"])
+@router.get(
+    "/accounts/by-code/{code:path}",
+    response_model=AccountOut,
+    tags=["accounts"],
+    dependencies=[requires("ledger:read")],
+)
 def get_account_by_code(code: str, db: DB) -> AccountOut:
     with db.session() as s:
         return AccountOut.of(svc.get_account_by_code(s, code))
 
 
-@router.get("/accounts/{account_id}", response_model=AccountOut, tags=["accounts"])
+@router.get(
+    "/accounts/{account_id}",
+    response_model=AccountOut,
+    tags=["accounts"],
+    dependencies=[requires("ledger:read")],
+)
 def get_account(account_id: uuid.UUID, db: DB) -> AccountOut:
     with db.session() as s:
         return AccountOut.of(svc.get_account(s, account_id))
 
 
-@router.get("/accounts/{account_id}/balance", response_model=BalanceOut, tags=["accounts"])
+@router.get(
+    "/accounts/{account_id}/balance",
+    response_model=BalanceOut,
+    tags=["accounts"],
+    dependencies=[requires("ledger:read")],
+)
 def get_balance(
     account_id: uuid.UUID,
     db: DB,
@@ -130,7 +172,12 @@ def get_balance(
         return BalanceOut.historical(svc.balance_as_of(s, account_id, as_of))
 
 
-@router.get("/accounts/{account_id}/postings", response_model=Page[PostingOut], tags=["accounts"])
+@router.get(
+    "/accounts/{account_id}/postings",
+    response_model=Page[PostingOut],
+    tags=["accounts"],
+    dependencies=[requires("ledger:read")],
+)
 def list_account_postings(
     request: Request,
     account_id: uuid.UUID,
@@ -156,8 +203,16 @@ def _entry_response(entry: Any) -> tuple[int, dict[str, Any]]:
     return 201, EntryOut.of(entry).model_dump(mode="json")
 
 
-@router.post("/entries", status_code=201, response_model=EntryOut, tags=["entries"])
-def create_entry(body: EntryCreate, db: DB, key: IdempotencyKey = None) -> JSONResponse:
+@router.post(
+    "/entries",
+    status_code=201,
+    response_model=EntryOut,
+    tags=["entries"],
+    dependencies=[requires("ledger:write")],
+)
+def create_entry(
+    body: EntryCreate, db: DB, principal: CurrentPrincipal, key: IdempotencyKey = None
+) -> JSONResponse:
     specs = [PostingSpec(p.account_id, p.direction, p.amount, p.currency) for p in body.postings]
 
     def op(s: Session) -> tuple[int, dict[str, Any]]:
@@ -172,11 +227,21 @@ def create_entry(body: EntryCreate, db: DB, key: IdempotencyKey = None) -> JSONR
             )
         )
 
-    return run_idempotent(db, scope="POST /v1/entries", key=key, body=body, operation=op)
+    return run_idempotent(
+        db, scope="POST /v1/entries", key=key, body=body, operation=op, principal=principal
+    )
 
 
-@router.post("/transfers", status_code=201, response_model=EntryOut, tags=["entries"])
-def create_transfer(body: TransferCreate, db: DB, key: IdempotencyKey = None) -> JSONResponse:
+@router.post(
+    "/transfers",
+    status_code=201,
+    response_model=EntryOut,
+    tags=["entries"],
+    dependencies=[requires("ledger:write")],
+)
+def create_transfer(
+    body: TransferCreate, db: DB, principal: CurrentPrincipal, key: IdempotencyKey = None
+) -> JSONResponse:
     def op(s: Session) -> tuple[int, dict[str, Any]]:
         return _entry_response(
             svc.transfer(
@@ -191,10 +256,17 @@ def create_transfer(body: TransferCreate, db: DB, key: IdempotencyKey = None) ->
             )
         )
 
-    return run_idempotent(db, scope="POST /v1/transfers", key=key, body=body, operation=op)
+    return run_idempotent(
+        db, scope="POST /v1/transfers", key=key, body=body, operation=op, principal=principal
+    )
 
 
-@router.get("/entries", response_model=Page[EntryOut], tags=["entries"])
+@router.get(
+    "/entries",
+    response_model=Page[EntryOut],
+    tags=["entries"],
+    dependencies=[requires("ledger:read")],
+)
 def list_entries(
     request: Request,
     db: DB,
@@ -218,17 +290,30 @@ def list_entries(
     return Page[EntryOut](data=data, next_cursor=encode_cursor(rows[-1].seq) if more else None)
 
 
-@router.get("/entries/{entry_id}", response_model=EntryOut, tags=["entries"])
+@router.get(
+    "/entries/{entry_id}",
+    response_model=EntryOut,
+    tags=["entries"],
+    dependencies=[requires("ledger:read")],
+)
 def get_entry(entry_id: uuid.UUID, db: DB) -> EntryOut:
     with db.session() as s:
         return EntryOut.of(svc.get_entry(s, entry_id))
 
 
 @router.post(
-    "/entries/{entry_id}/reverse", status_code=201, response_model=EntryOut, tags=["entries"]
+    "/entries/{entry_id}/reverse",
+    status_code=201,
+    response_model=EntryOut,
+    tags=["entries"],
+    dependencies=[requires("ledger:write")],
 )
 def reverse_entry(
-    entry_id: uuid.UUID, db: DB, body: ReversalCreate | None = None, key: IdempotencyKey = None
+    entry_id: uuid.UUID,
+    db: DB,
+    principal: CurrentPrincipal,
+    body: ReversalCreate | None = None,
+    key: IdempotencyKey = None,
 ) -> JSONResponse:
     req = body or ReversalCreate.model_validate({})
 
@@ -244,14 +329,24 @@ def reverse_entry(
         )
 
     return run_idempotent(
-        db, scope=f"POST /v1/entries/{entry_id}/reverse", key=key, body=req, operation=op
+        db,
+        scope=f"POST /v1/entries/{entry_id}/reverse",
+        key=key,
+        body=req,
+        operation=op,
+        principal=principal,
     )
 
 
 # --------------------------------------------------------------------------- reports
 
 
-@router.get("/reports/trial-balance", response_model=TrialBalanceOut, tags=["reports"])
+@router.get(
+    "/reports/trial-balance",
+    response_model=TrialBalanceOut,
+    tags=["reports"],
+    dependencies=[requires("ledger:read")],
+)
 def get_trial_balance(db: DB) -> TrialBalanceOut:
     with db.session() as s:
         lines = svc.trial_balance(s)
@@ -261,7 +356,12 @@ def get_trial_balance(db: DB) -> TrialBalanceOut:
     )
 
 
-@router.get("/reports/integrity", response_model=IntegrityOut, tags=["reports"])
+@router.get(
+    "/reports/integrity",
+    response_model=IntegrityOut,
+    tags=["reports"],
+    dependencies=[requires("ledger:read")],
+)
 def get_integrity(db: DB) -> IntegrityOut:
     with db.session() as s, s.begin():
         s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))

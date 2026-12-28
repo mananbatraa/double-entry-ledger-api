@@ -54,9 +54,9 @@ def fingerprint(scope: str, payload: Any) -> str:
     return hashlib.sha256(f"{scope}\n{canonical}".encode()).hexdigest()
 
 
-def _lookup(db: Database, scope: str, key: str) -> IdempotencyRecord | None:
+def _lookup(db: Database, owner: str, scope: str, key: str) -> IdempotencyRecord | None:
     with db.session() as s:
-        return s.get(IdempotencyRecord, (scope, key))
+        return s.get(IdempotencyRecord, (owner, scope, key))
 
 
 def _replay(record: IdempotencyRecord, request_hash: str, key: str) -> IdempotentResult:
@@ -75,15 +75,20 @@ def execute(
     key: str | None,
     request_hash: str,
     operation: Operation,
+    owner: str = "",
 ) -> IdempotentResult:
-    """Run ``operation`` at most once per ``(scope, key)`` and return its response."""
+    """Run ``operation`` at most once per ``(owner, scope, key)`` and return its response.
+
+    ``owner`` is the calling API key: each client has its own key space, as at Stripe, so
+    one client can never be served another client's stored response.
+    """
     if key is None:
         status, body = db.transact(operation)
         return IdempotentResult(status, body, replayed=False)
     if not key or len(key) > MAX_KEY_LENGTH:
         raise ValidationFailed(f"Idempotency-Key must be 1-{MAX_KEY_LENGTH} characters")
 
-    existing = _lookup(db, scope, key)
+    existing = _lookup(db, owner, scope, key)
     if existing is not None:
         return _replay(existing, request_hash, key)
 
@@ -91,6 +96,7 @@ def execute(
         # Claim the key first: concurrent duplicates queue behind this row.
         s.add(
             IdempotencyRecord(
+                owner=owner,
                 scope=scope,
                 key=key,
                 request_hash=request_hash,
@@ -102,7 +108,11 @@ def execute(
         status, body = operation(s)
         s.execute(
             update(IdempotencyRecord)
-            .where(IdempotencyRecord.scope == scope, IdempotencyRecord.key == key)
+            .where(
+                IdempotencyRecord.owner == owner,
+                IdempotencyRecord.scope == scope,
+                IdempotencyRecord.key == key,
+            )
             .values(response_status=status, response_body=body)
         )
         return status, body
@@ -112,7 +122,7 @@ def execute(
     except IntegrityError as exc:
         if sqlstate(exc) != "23505" or "idempotency_keys" not in str(exc.orig):
             raise
-        winner = _lookup(db, scope, key)
+        winner = _lookup(db, owner, scope, key)
         if winner is None:  # pragma: no cover - the winner committed, so it must exist
             raise
         return _replay(winner, request_hash, key)

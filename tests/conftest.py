@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
+from ledger import auth
 from ledger.api.app import create_app
 from ledger.config import Settings
 from ledger.db import Database
@@ -35,7 +36,7 @@ BASE_URL = os.environ.get(
 TABLES = (
     "reconciliation_items, reconciliation_runs, "
     "webhook_attempts, webhook_deliveries, webhook_events, webhook_endpoints, "
-    "postings, journal_entries, accounts, idempotency_keys"
+    "postings, journal_entries, accounts, idempotency_keys, api_keys"
 )
 
 
@@ -96,9 +97,20 @@ def _clean(request: pytest.FixtureRequest) -> Iterator[None]:
         truncate(request.getfixturevalue("db"))
 
 
+def make_key(db: Database, *scopes: str, name: str = "test") -> str:
+    """Create an API key (every scope when none are given) and return its plaintext."""
+    wanted = scopes or tuple(auth.SCOPES)
+    return db.transact(lambda s: auth.create_key(s, name=name, scopes=wanted)[1])
+
+
+def bearer(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
+
+
 @pytest.fixture
 def client(settings: Settings, db: Database) -> Iterator[TestClient]:
-    with TestClient(create_app(settings, db)) as c:
+    """API client authenticated with an all-scopes key (auth itself: test_auth.py)."""
+    with TestClient(create_app(settings, db), headers=bearer(make_key(db, name="admin"))) as c:
         yield c
 
 

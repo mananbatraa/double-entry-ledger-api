@@ -19,6 +19,7 @@ from ledger.domain import (
 )
 from ledger.models import (
     Account,
+    ApiKey,
     JournalEntry,
     Posting,
     ReconciliationItem,
@@ -540,3 +541,55 @@ class ReconciliationItemOut(BaseModel):
             ledger=ledger,
             difference=i.difference,
         )
+
+
+# --------------------------------------------------------------------------- API keys
+
+
+class ApiKeyCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    scopes: list[str] = Field(min_length=1, examples=[["ledger:read", "ledger:write"]])
+    expires_at: dt.datetime | None = Field(
+        default=None, description="Optional expiry (timezone-aware); the key stops working then."
+    )
+
+
+class ApiKeyOut(BaseModel):
+    id: uuid.UUID
+    public_id: str = Field(description="Non-secret part of the key, shown in logs and lists.")
+    name: str
+    scopes: list[str]
+    created_at: dt.datetime
+    expires_at: dt.datetime | None
+    revoked_at: dt.datetime | None
+    last_used_at: dt.datetime | None = Field(
+        description="Refreshed at most once per LEDGER_API_KEY_TOUCH_INTERVAL_SECONDS."
+    )
+
+    @classmethod
+    def of(cls, k: ApiKey) -> ApiKeyOut:
+        return cls(
+            id=k.id,
+            public_id=k.public_id,
+            name=k.name,
+            scopes=list(k.scopes),
+            created_at=k.created_at,
+            expires_at=k.expires_at,
+            revoked_at=k.revoked_at,
+            last_used_at=k.last_used_at,
+        )
+
+
+class ApiKeyWithSecret(ApiKeyOut):
+    """Returned only on create: the key itself is not stored and cannot be read later."""
+
+    key: str
+
+
+class WhoAmI(BaseModel):
+    key_id: uuid.UUID | None
+    name: str
+    scopes: list[str]
+    auth_enabled: bool

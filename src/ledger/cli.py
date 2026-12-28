@@ -1,5 +1,5 @@
 """``ledger`` command: serve the API, run migrations, verify integrity, purge old keys,
-run the webhook delivery worker, reconcile a statement CSV."""
+run the webhook delivery worker, reconcile a statement CSV, manage API keys."""
 
 from __future__ import annotations
 
@@ -181,6 +181,59 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0 if summary["status"] == ReconciliationStatus.RECONCILED.value else 2
 
 
+def cmd_api_keys(args: argparse.Namespace) -> int:
+    from ledger import auth
+    from ledger.api.schemas import ApiKeyOut
+    from ledger.errors import LedgerError
+
+    db = Database(get_settings())
+    try:
+        if args.action == "create":
+            scopes = [x for item in args.scope for x in item.split(",") if x]
+            if "all" in scopes:
+                scopes = list(auth.SCOPES)
+            expires = (
+                dt.datetime.now(dt.UTC) + dt.timedelta(days=args.expires_in_days)
+                if args.expires_in_days
+                else None
+            )
+
+            def create(s: Session) -> tuple[dict[str, object], str]:
+                key, plaintext = auth.create_key(
+                    s, name=args.name, scopes=scopes, expires_at=expires
+                )
+                return ApiKeyOut.of(key).model_dump(mode="json"), plaintext
+
+            try:
+                info, plaintext = db.transact(create)
+            except LedgerError as exc:
+                print(f"error: {exc.detail}", file=sys.stderr)
+                return 2
+            if args.quiet:
+                print(plaintext)
+            else:
+                print(json.dumps({**info, "key": plaintext}, indent=2))
+                print(
+                    "Store the key now: it is not saved and cannot be shown again.", file=sys.stderr
+                )
+        elif args.action == "list":
+            with db.session() as s:
+                rows = [ApiKeyOut.of(k).model_dump(mode="json") for k in auth.list_keys(s)]
+            print(json.dumps(rows, indent=2))
+        else:
+            try:
+                key = db.transact(
+                    lambda s: ApiKeyOut.of(auth.revoke_key(s, auth.find_key(s, args.key)))
+                )
+            except LedgerError as exc:
+                print(f"error: {exc.detail}", file=sys.stderr)
+                return 2
+            print(json.dumps(key.model_dump(mode="json"), indent=2))
+    finally:
+        db.dispose()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ledger", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -219,6 +272,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--closing-balance", type=int, default=None, help="minor units")
     p.add_argument("--show", type=int, default=50, help="exceptions to print (default 50)")
     p.set_defaults(fn=cmd_reconcile)
+
+    p = sub.add_parser("api-keys", help="create, list or revoke API keys")
+    keys = p.add_subparsers(dest="action", required=True)
+    k = keys.add_parser("create", help="create a key and print it (shown only once)")
+    k.add_argument("--name", required=True)
+    k.add_argument(
+        "--scope",
+        action="append",
+        required=True,
+        help="scope to grant; repeat or comma-separate; 'all' grants every scope",
+    )
+    k.add_argument("--expires-in-days", type=int, default=None)
+    k.add_argument("--quiet", "-q", action="store_true", help="print only the key")
+    keys.add_parser("list", help="list keys (never their secrets)")
+    k = keys.add_parser("revoke", help="revoke a key by id or public id")
+    k.add_argument("key")
+    p.set_defaults(fn=cmd_api_keys)
 
     args = parser.parse_args(argv)
     code: int = args.fn(args)
