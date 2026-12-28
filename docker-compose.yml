@@ -55,6 +55,9 @@ services:
     image: double-entry-ledger-api:local
     build: .
     command: ["ledger", "expire-holds", "--interval", "2"]
+    # The image's healthcheck probes the API port, which this process does not open. A
+    # sweeper that stops working shows up in ledger_hold_expiry_lag_seconds instead.
+    healthcheck: { disable: true }
     environment:
       LEDGER_DATABASE_URL: postgresql+psycopg://ledger:ledger@postgres:5432/ledger
     depends_on:
