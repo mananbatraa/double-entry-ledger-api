@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     #: interval instead of one per request).
     api_key_touch_interval_seconds: int = Field(default=60, ge=1)
 
+    # Holds ----------------------------------------------------------------------------
+    #: How long a hold reserves funds when the request does not say, and the most it may
+    #: ask for (card networks let authorizations live 7 to 30 days).
+    hold_default_ttl_seconds: int = Field(default=7 * 86_400, ge=1)
+    hold_max_ttl_seconds: int = Field(default=30 * 86_400, ge=1)
+
     # Webhooks ---------------------------------------------------------------------
     #: Allow plain-http endpoint URLs (local development and tests only).
     webhook_allow_http: bool = False

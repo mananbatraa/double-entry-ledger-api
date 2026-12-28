@@ -13,6 +13,7 @@ from ledger.domain import (
     AccountType,
     DeliveryStatus,
     Direction,
+    HoldStatus,
     MatchMethod,
     ReconciliationItemKind,
     ReconciliationStatus,
@@ -20,6 +21,7 @@ from ledger.domain import (
 from ledger.models import (
     Account,
     ApiKey,
+    Hold,
     JournalEntry,
     Posting,
     ReconciliationItem,
@@ -88,6 +90,27 @@ class ReversalCreate(_In):
     metadata: Metadata
 
 
+class HoldCreate(_In):
+    source_account_id: uuid.UUID = Field(description="Account whose funds are reserved")
+    destination_account_id: uuid.UUID = Field(description="Account a capture pays into")
+    amount: Amount
+    expires_in_seconds: int | None = Field(
+        default=None, ge=1, description="Lifetime of the hold (server default if unset)"
+    )
+    description: Annotated[str, StringConstraints(max_length=1000)] = ""
+    external_ref: Annotated[str, StringConstraints(max_length=200)] | None = None
+    metadata: Metadata
+
+
+class HoldCapture(_In):
+    amount: Amount | None = Field(
+        default=None, description="At most the held amount (default: all); the rest is released"
+    )
+    description: Annotated[str, StringConstraints(max_length=1000)] | None = None
+    effective_date: dt.date | None = None
+    metadata: Metadata
+
+
 EventTypeName = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 Url = Annotated[str, StringConstraints(min_length=8, max_length=2000)]
 
@@ -127,6 +150,8 @@ class AccountOut(BaseModel):
     balance: int
     debit_total: int
     credit_total: int
+    held: int = Field(description="Reserved by pending holds; still part of balance")
+    available: int = Field(description="balance - held: what can still be spent")
     version: int
     metadata: dict[str, Any]
     created_at: dt.datetime
@@ -144,6 +169,8 @@ class AccountOut(BaseModel):
             balance=a.balance,
             debit_total=a.debit_total,
             credit_total=a.credit_total,
+            held=a.held_total,
+            available=a.available,
             version=a.version,
             metadata=a.metadata_,
             created_at=a.created_at,
@@ -200,6 +227,44 @@ class EntryOut(BaseModel):
         )
 
 
+class HoldOut(BaseModel):
+    id: uuid.UUID
+    seq: int
+    source_account_id: uuid.UUID
+    destination_account_id: uuid.UUID
+    amount: int
+    currency: str
+    status: HoldStatus
+    captured_amount: int | None
+    entry_id: uuid.UUID | None = Field(description="Journal entry posted by the capture")
+    description: str
+    external_ref: str | None
+    metadata: dict[str, Any]
+    expires_at: dt.datetime
+    resolved_at: dt.datetime | None
+    created_at: dt.datetime
+
+    @classmethod
+    def of(cls, h: Hold) -> HoldOut:
+        return cls(
+            id=h.id,
+            seq=h.seq,
+            source_account_id=h.source_account_id,
+            destination_account_id=h.destination_account_id,
+            amount=h.amount,
+            currency=h.currency,
+            status=h.status,
+            captured_amount=h.captured_amount,
+            entry_id=h.entry_id,
+            description=h.description,
+            external_ref=h.external_ref,
+            metadata=h.metadata_,
+            expires_at=h.expires_at,
+            resolved_at=h.resolved_at,
+            created_at=h.created_at,
+        )
+
+
 class Page[T](BaseModel):
     data: list[T]
     next_cursor: str | None = Field(
@@ -214,6 +279,8 @@ class BalanceOut(BaseModel):
     balance: int
     debit_total: int
     credit_total: int
+    held: int | None = Field(description="Reserved by pending holds; null for past dates")
+    available: int | None = Field(description="balance - held; null for past dates")
 
     @classmethod
     def current(cls, a: Account) -> BalanceOut:
@@ -224,6 +291,8 @@ class BalanceOut(BaseModel):
             balance=a.balance,
             debit_total=a.debit_total,
             credit_total=a.credit_total,
+            held=a.held_total,
+            available=a.available,
         )
 
     @classmethod
@@ -235,6 +304,8 @@ class BalanceOut(BaseModel):
             balance=b.balance,
             debit_total=b.debit_total,
             credit_total=b.credit_total,
+            held=None,
+            available=None,
         )
 
 
@@ -264,6 +335,7 @@ class IntegrityOut(BaseModel):
     accounts_checked: int
     drifted_accounts: list[dict[str, Any]]
     unbalanced_entries: list[str]
+    drifted_holds: list[dict[str, Any]]
 
 
 class CircuitOut(BaseModel):

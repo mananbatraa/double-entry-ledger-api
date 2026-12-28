@@ -9,8 +9,8 @@ Three sources feed ``/metrics``:
   are queued on the session with :func:`on_commit` and only applied once the transaction
   commits, so a rolled-back or retried transaction never counts twice.
 * **Queue state** read from Postgres at scrape time by :class:`LedgerStateCollector`
-  (webhook backlog, delivery lag, disabled endpoints). Every API replica reports the
-  same values, so alert rules aggregate them with ``max``.
+  (webhook backlog, delivery lag, disabled endpoints, pending and overdue
+  holds). Every API replica reports the same values, so alert rules aggregate them with ``max``.
 
 The API runs several uvicorn worker processes. When ``PROMETHEUS_MULTIPROC_DIR`` is set
 (``ledger serve --workers N`` sets it), counters and histograms are written to per-process
@@ -90,6 +90,11 @@ EVENTS = Counter(
     "ledger_events_total",
     "Webhook events committed to the outbox, by type.",
     ["type"],
+)
+HOLDS = Counter(
+    "ledger_holds_total",
+    "Authorization hold transitions committed, by event (created, captured, voided, expired).",
+    ["event"],
 )
 IDEMPOTENT_REPLAYS = Counter(
     "ledger_idempotent_replays_total",
@@ -239,6 +244,14 @@ _ENDPOINTS_SQL = text(
     """
 )
 
+_HOLDS_SQL = text(
+    """
+    SELECT count(*) AS pending,
+           greatest(coalesce(extract(epoch FROM now() - min(expires_at)), 0), 0) AS overdue
+    FROM holds WHERE status = 'pending'
+    """
+)
+
 
 class LedgerStateCollector(Collector):
     """Reads queue state from Postgres on every scrape (one short read-only transaction
@@ -259,6 +272,7 @@ class LedgerStateCollector(Collector):
                 s.execute(text(f"SET LOCAL statement_timeout = {int(self.timeout_ms)}"))
                 s.execute(text("SET TRANSACTION READ ONLY"))
                 q = s.execute(_STATE_SQL).one()
+                holds = s.execute(_HOLDS_SQL).one()
                 endpoints: dict[bool, int] = {}
                 tripped = 0
                 for enabled, n, open_ in s.execute(_ENDPOINTS_SQL):
@@ -308,6 +322,15 @@ class LedgerStateCollector(Collector):
             "How overdue the most overdue due delivery is, excluding deliveries held by an "
             "open circuit (0 when none): the worker is not keeping up.",
             float(q.lag),
+        )
+        yield _gauge(
+            "ledger_holds_pending", "Authorization holds currently reserving funds.", holds.pending
+        )
+        yield _gauge(
+            "ledger_hold_expiry_lag_seconds",
+            "How long ago the most overdue pending hold should have expired (0 when none): "
+            "the expiry sweeper is not running or not keeping up.",
+            float(holds.overdue),
         )
         fam = GaugeMetricFamily(
             "ledger_webhook_endpoints", "Webhook endpoints, by enabled flag.", labels=["enabled"]

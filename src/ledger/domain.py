@@ -52,10 +52,23 @@ class DeliveryStatus(enum.StrEnum):
     DEAD = "dead"  # gave up: attempts exhausted, endpoint gone (410) or disabled
 
 
+class HoldStatus(enum.StrEnum):
+    """Lifecycle of an authorization hold; everything but ``PENDING`` is final."""
+
+    PENDING = "pending"  # funds are reserved
+    CAPTURED = "captured"  # a journal entry moved the money
+    VOIDED = "voided"  # released by the caller
+    EXPIRED = "expired"  # released because its deadline passed
+
+
 class EventType(enum.StrEnum):
     ACCOUNT_CREATED = "account.created"
     ENTRY_POSTED = "entry.posted"
     ENTRY_REVERSED = "entry.reversed"
+    HOLD_CREATED = "hold.created"
+    HOLD_CAPTURED = "hold.captured"
+    HOLD_VOIDED = "hold.voided"
+    HOLD_EXPIRED = "hold.expired"
     RECONCILIATION_COMPLETED = "reconciliation.completed"
     PING = "ping"
 

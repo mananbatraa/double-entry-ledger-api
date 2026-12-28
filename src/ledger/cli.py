@@ -1,5 +1,5 @@
 """``ledger`` command: serve the API, run migrations, verify integrity, purge old keys,
-run the webhook delivery worker, reconcile a statement CSV, manage API keys."""
+expire holds, run the webhook delivery worker, reconcile a statement CSV, manage API keys."""
 
 from __future__ import annotations
 
@@ -66,11 +66,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(_: argparse.Namespace) -> int:
+    from sqlalchemy import text
+
     from ledger.services.ledger import trial_balance, verify_integrity
 
     db = Database(get_settings())
     try:
-        with db.session() as s:
+        with db.session() as s, s.begin():
+            # One snapshot for every query, or concurrent writes would look like drift.
+            s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
             report = verify_integrity(s)
             lines = trial_balance(s)
     finally:
@@ -80,6 +84,7 @@ def cmd_verify(_: argparse.Namespace) -> int:
         "accounts_checked": report.accounts_checked,
         "drifted_accounts": report.drifted_accounts,
         "unbalanced_entries": report.unbalanced_entries,
+        "drifted_holds": report.drifted_holds,
         "trial_balance": [
             {"currency": x.currency, "debits": x.debit_total, "credits": x.credit_total}
             for x in lines
@@ -100,6 +105,45 @@ def cmd_purge(args: argparse.Namespace) -> int:
     finally:
         db.dispose()
     print(f"purged {n} idempotency key(s) older than {hours}h")
+    return 0
+
+
+def cmd_expire_holds(args: argparse.Namespace) -> int:
+    import logging
+    import signal
+    import threading
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from ledger.services.hold_release import expire_batch
+
+    settings = get_settings()
+    logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(message)s")
+    db = Database(settings)
+
+    def sweep() -> int:
+        total = 0
+        # One short transaction per batch, so account locks are held only briefly.
+        while n := db.transact(lambda s: expire_batch(s, limit=args.batch_size)):
+            total += n
+        return total
+
+    try:
+        if args.interval is None:
+            print(f"expired {sweep()} hold(s)")
+            return 0
+        stop = threading.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stop.set())
+        while not stop.is_set():
+            try:
+                if n := sweep():
+                    logging.info("expired %d hold(s)", n)
+            except SQLAlchemyError:  # e.g. a database restart: try again next time
+                logging.exception("hold expiry sweep failed")
+            stop.wait(args.interval)
+    finally:
+        db.dispose()
     return 0
 
 
@@ -254,6 +298,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("purge-idempotency-keys", help="delete expired idempotency keys")
     p.add_argument("--hours", type=int, default=None)
     p.set_defaults(fn=cmd_purge)
+
+    p = sub.add_parser("expire-holds", help="release holds whose deadline has passed")
+    p.add_argument(
+        "--interval", type=float, default=None, help="keep running, sweeping every N seconds"
+    )
+    p.add_argument("--batch-size", type=int, default=200, help="holds per transaction")
+    p.set_defaults(fn=cmd_expire_holds)
 
     p = sub.add_parser("webhooks-worker", help="send queued webhook deliveries")
     p.add_argument("--once", action="store_true", help="process one batch and exit")

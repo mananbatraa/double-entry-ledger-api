@@ -36,7 +36,7 @@ BASE_URL = os.environ.get(
 TABLES = (
     "reconciliation_items, reconciliation_runs, "
     "webhook_attempts, webhook_deliveries, webhook_events, webhook_endpoints, "
-    "postings, journal_entries, accounts, idempotency_keys, api_keys"
+    "holds, postings, journal_entries, accounts, idempotency_keys, api_keys"
 )
 
 

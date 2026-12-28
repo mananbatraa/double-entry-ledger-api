@@ -8,7 +8,9 @@ ascending id order. Locking in one global order means two entries that share acc
 always queue instead of deadlocking, and the balance check plus the balance update happen
 while no one else can move those accounts. The database backs this up with a CHECK
 constraint (no overdraft), a deferred constraint trigger (every entry balances per
-currency at commit) and triggers that reject UPDATE/DELETE on journal rows.
+currency at commit) and triggers that reject UPDATE/DELETE on journal rows. Holds
+(:mod:`ledger.services.holds`) reserve part of a balance; the overdraft rule counts it as
+spent.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +32,7 @@ from ledger.domain import (
     AccountType,
     Direction,
     EventType,
+    HoldStatus,
     PostingSpec,
     net_by_account,
     reversal_of,
@@ -45,7 +48,8 @@ from ledger.errors import (
     NotFound,
     ValidationFailed,
 )
-from ledger.models import Account, JournalEntry, Posting
+from ledger.models import Account, Hold, JournalEntry, Posting
+from ledger.services.hold_release import lock_accounts, release_overdue_for
 from ledger.webhooks import service as webhooks
 from ledger.webhooks.payloads import account_payload, entry_payload
 
@@ -130,25 +134,18 @@ def post_entry(
     effective_date: dt.date | None = None,
     metadata: dict[str, Any] | None = None,
     reverses_entry_id: uuid.UUID | None = None,
+    release_held: Mapping[uuid.UUID, int] | None = None,
 ) -> JournalEntry:
-    """Validate and record a balanced journal entry, updating account balances atomically."""
+    """Validate and record a balanced journal entry, updating account balances atomically.
+
+    ``release_held`` gives reserved money back to accounts in the same step, so capturing
+    a hold spends exactly what that hold set aside.
+    """
     items = validate_postings(postings)
     per_account = net_by_account(items)
 
-    # Lock in a global order (ascending id) so concurrent entries never deadlock.
     ids = sorted(per_account)
-    locked = {
-        a.id: a
-        for a in s.scalars(
-            select(Account)
-            .where(Account.id.in_(ids))
-            .order_by(Account.id)
-            .with_for_update()
-            # Overwrite any copy already in the identity map (e.g. loaded unlocked by
-            # transfer()); otherwise the overdraft check would run on stale totals.
-            .execution_options(populate_existing=True)
-        )
-    }
+    locked = lock_accounts(s, ids)
     missing = [str(i) for i in ids if i not in locked]
     if missing:
         raise NotFound(f"unknown account(s): {', '.join(missing)}", accounts=missing)
@@ -167,15 +164,23 @@ def post_entry(
         new_credits = acct.credit_total + credits
         if new_debits > MAX_AMOUNT or new_credits > MAX_AMOUNT:
             raise ValidationFailed(f"account {acct.code} totals would overflow")
+        if release_held:
+            acct.held_total -= release_held.get(acct_id, 0)
         before = acct.balance
         after = signed_balance(acct.normal_balance, new_debits, new_credits)
-        if not acct.allow_negative and after < 0 and after < before:
-            raise InsufficientFunds(
-                f"account {acct.code} has balance {before} {acct.currency}; "
-                f"this entry would take it to {after}",
-                account_id=str(acct.id),
-                balance=before,
-            )
+        if not acct.allow_negative and after < acct.held_total and after < before:
+            # Money behind holds that have already expired is spendable.
+            release_overdue_for(s, acct)
+            if after < acct.held_total:
+                held = f" ({acct.held_total} of it held)" if acct.held_total else ""
+                raise InsufficientFunds(
+                    f"account {acct.code} has balance {before} {acct.currency}{held}; "
+                    f"this entry would take it to {after}",
+                    account_id=str(acct.id),
+                    balance=before,
+                    held=acct.held_total,
+                    available=acct.available,
+                )
         acct.debit_total = new_debits
         acct.credit_total = new_credits
         acct.version += 1
@@ -213,6 +218,20 @@ def post_entry(
     return entry
 
 
+def require_same_normal_side(src: Account, dst: Account) -> None:
+    """A two-leg transfer lowers ``src`` and raises ``dst``; see :func:`transfer`."""
+    if src.currency != dst.currency:
+        raise CurrencyMismatch(
+            f"account {src.code} is {src.currency}, account {dst.code} is {dst.currency}",
+            account_id=str(dst.id),
+        )
+    if src.normal_balance != dst.normal_balance:
+        raise ValidationFailed(
+            f"{src.code} is {src.normal_balance}-normal and {dst.code} is "
+            f"{dst.normal_balance}-normal; post a journal entry with explicit directions"
+        )
+
+
 def transfer(
     s: Session,
     *,
@@ -237,11 +256,7 @@ def transfer(
         raise ValidationFailed("source and destination must differ")
     src = get_account(s, source_id)
     dst = get_account(s, destination_id)
-    if src.normal_balance != dst.normal_balance:
-        raise ValidationFailed(
-            f"{src.code} is {src.normal_balance}-normal and {dst.code} is "
-            f"{dst.normal_balance}-normal; post a journal entry with explicit directions"
-        )
+    require_same_normal_side(src, dst)
     cur = currency or src.currency
     src_dir = src.normal_balance.opposite()
     dst_dir = dst.normal_balance
@@ -392,14 +407,20 @@ class IntegrityReport:
     accounts_checked: int
     drifted_accounts: list[dict[str, Any]]
     unbalanced_entries: list[str]
+    #: Accounts whose ``held_total`` is not the sum of their pending holds.
+    drifted_holds: list[dict[str, Any]]
 
     @property
     def ok(self) -> bool:
-        return not self.drifted_accounts and not self.unbalanced_entries
+        return not (self.drifted_accounts or self.unbalanced_entries or self.drifted_holds)
 
 
 def verify_integrity(s: Session) -> IntegrityReport:
-    """Recompute every cached balance from postings and re-check every entry balances."""
+    """Recompute every cached balance from postings and holds, and re-check every entry.
+
+    Several queries: run it in a ``REPEATABLE READ`` transaction, or writes committed
+    between them look like drift.
+    """
     sums: dict[uuid.UUID, list[int]] = defaultdict(lambda: [0, 0])
     for acct_id, direction, total in s.execute(
         select(Posting.account_id, Posting.direction, func.sum(Posting.amount)).group_by(
@@ -407,7 +428,16 @@ def verify_integrity(s: Session) -> IntegrityReport:
         )
     ):
         sums[acct_id][0 if direction is Direction.DEBIT else 1] = int(total)
+    pending: dict[uuid.UUID, int] = {
+        account_id: int(total)
+        for account_id, total in s.execute(
+            select(Hold.source_account_id, func.sum(Hold.amount))
+            .where(Hold.status == HoldStatus.PENDING)
+            .group_by(Hold.source_account_id)
+        )
+    }
     drifted: list[dict[str, Any]] = []
+    drifted_holds: list[dict[str, Any]] = []
     accounts = list(s.scalars(select(Account)))
     for a in accounts:
         d, c = sums.get(a.id, [0, 0])
@@ -420,10 +450,21 @@ def verify_integrity(s: Session) -> IntegrityReport:
                     "computed": [d, c],
                 }
             )
+        if a.held_total != pending.get(a.id, 0):
+            drifted_holds.append(
+                {
+                    "account_id": str(a.id),
+                    "code": a.code,
+                    "cached": a.held_total,
+                    "computed": pending.get(a.id, 0),
+                }
+            )
     signed = case((Posting.direction == Direction.DEBIT, Posting.amount), else_=-Posting.amount)
     unbalanced = s.scalars(
         select(Posting.entry_id)
         .group_by(Posting.entry_id, Posting.currency)
         .having(func.sum(signed) != 0)
     )
-    return IntegrityReport(len(accounts), drifted, sorted({str(e) for e in unbalanced}))
+    return IntegrityReport(
+        len(accounts), drifted, sorted({str(e) for e in unbalanced}), drifted_holds
+    )

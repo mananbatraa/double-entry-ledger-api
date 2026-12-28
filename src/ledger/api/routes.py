@@ -371,4 +371,5 @@ def get_integrity(db: DB) -> IntegrityOut:
         accounts_checked=r.accounts_checked,
         drifted_accounts=r.drifted_accounts,
         unbalanced_entries=r.unbalanced_entries,
+        drifted_holds=r.drifted_holds,
     )

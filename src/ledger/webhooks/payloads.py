@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ledger.models import Account, JournalEntry, ReconciliationRun, WebhookEvent
+from ledger.models import Account, Hold, JournalEntry, ReconciliationRun, WebhookEvent
 
 
 def account_payload(a: Account) -> dict[str, Any]:
@@ -23,6 +23,8 @@ def account_payload(a: Account) -> dict[str, Any]:
         "balance": a.balance,
         "debit_total": a.debit_total,
         "credit_total": a.credit_total,
+        "held": a.held_total,
+        "available": a.available,
         "version": a.version,
         "metadata": a.metadata_,
         "created_at": a.created_at.isoformat().replace("+00:00", "Z"),
@@ -52,6 +54,26 @@ def entry_payload(e: JournalEntry) -> dict[str, Any]:
             }
             for p in e.postings
         ],
+    }
+
+
+def hold_payload(h: Hold) -> dict[str, Any]:
+    return {
+        "id": str(h.id),
+        "seq": h.seq,
+        "source_account_id": str(h.source_account_id),
+        "destination_account_id": str(h.destination_account_id),
+        "amount": h.amount,
+        "currency": h.currency,
+        "status": h.status.value,
+        "captured_amount": h.captured_amount,
+        "entry_id": str(h.entry_id) if h.entry_id else None,
+        "description": h.description,
+        "external_ref": h.external_ref,
+        "metadata": h.metadata_,
+        "expires_at": h.expires_at.isoformat().replace("+00:00", "Z"),
+        "resolved_at": h.resolved_at.isoformat().replace("+00:00", "Z") if h.resolved_at else None,
+        "created_at": h.created_at.isoformat().replace("+00:00", "Z"),
     }
 
 

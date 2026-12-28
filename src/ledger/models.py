@@ -34,6 +34,7 @@ from ledger.domain import (
     AccountType,
     DeliveryStatus,
     Direction,
+    HoldStatus,
     MatchMethod,
     ReconciliationItemKind,
     ReconciliationStatus,
@@ -57,9 +58,10 @@ class Account(Base):
         UniqueConstraint("id", "currency", name="uq_accounts_id_currency"),
         CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_accounts_currency_iso"),
         CheckConstraint("debit_total >= 0 AND credit_total >= 0", name="ck_accounts_totals"),
+        CheckConstraint("held_total >= 0", name="ck_accounts_held_total"),
         CheckConstraint(
             "allow_negative OR CASE WHEN normal_balance = 'debit' "
-            "THEN debit_total - credit_total ELSE credit_total - debit_total END >= 0",
+            "THEN debit_total - credit_total ELSE credit_total - debit_total END >= held_total",
             name="ck_accounts_no_overdraft",
         ),
     )
@@ -73,7 +75,9 @@ class Account(Base):
     allow_negative: Mapped[bool] = mapped_column(Boolean)
     debit_total: Mapped[int] = mapped_column(BigInteger, default=0)
     credit_total: Mapped[int] = mapped_column(BigInteger, default=0)
-    #: Bumped on every balance change; lets clients detect concurrent movement.
+    #: Sum of this account's pending holds: still in ``balance``, but not spendable.
+    held_total: Mapped[int] = mapped_column(BigInteger, default=0)
+    #: Bumped on every balance or hold change; lets clients detect concurrent movement.
     version: Mapped[int] = mapped_column(BigInteger, default=0)
     metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", default=dict)
     created_at: Mapped[dt.datetime] = mapped_column(
@@ -83,6 +87,11 @@ class Account(Base):
     @property
     def balance(self) -> int:
         return signed_balance(self.normal_balance, self.debit_total, self.credit_total)
+
+    @property
+    def available(self) -> int:
+        """What can still be spent or held."""
+        return self.balance - self.held_total
 
 
 class JournalEntry(Base):
@@ -138,6 +147,68 @@ class Posting(Base):
     )
 
     entry: Mapped[JournalEntry] = relationship(back_populates="postings")
+
+
+class Hold(Base):
+    """Money reserved on ``source`` for a later transfer to ``destination``."""
+
+    __tablename__ = "holds"
+    __mapper_args__ = {"eager_defaults": True}  # noqa: RUF012
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["source_account_id", "currency"],
+            ["accounts.id", "accounts.currency"],
+            name="fk_holds_source_currency",
+        ),
+        ForeignKeyConstraint(
+            ["destination_account_id", "currency"],
+            ["accounts.id", "accounts.currency"],
+            name="fk_holds_destination_currency",
+        ),
+        CheckConstraint("amount > 0", name="ck_holds_amount_positive"),
+        CheckConstraint(
+            "source_account_id <> destination_account_id", name="ck_holds_distinct_accounts"
+        ),
+        CheckConstraint(
+            "(status = 'pending') = (resolved_at IS NULL) "
+            "AND (status = 'captured') = (entry_id IS NOT NULL) "
+            "AND (status = 'captured') = (captured_amount IS NOT NULL) "
+            "AND (captured_amount IS NULL OR captured_amount BETWEEN 1 AND amount)",
+            name="ck_holds_shape",
+        ),
+        Index("ix_holds_source_seq", "source_account_id", "seq"),
+        # The sweeper's scan, and the same per account for on-demand expiry.
+        Index("ix_holds_pending_expiry", "expires_at", postgresql_where=text("status = 'pending'")),
+        Index(
+            "ix_holds_source_pending_expiry",
+            "source_account_id",
+            "expires_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    seq: Mapped[int] = mapped_column(BigInteger, Identity(always=True), unique=True)
+    source_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    destination_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    amount: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3))
+    status: Mapped[HoldStatus] = mapped_column(
+        _enum(HoldStatus, "hold_status"), default=HoldStatus.PENDING
+    )
+    captured_amount: Mapped[int | None] = mapped_column(BigInteger)
+    #: The journal entry the capture posted.
+    entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("journal_entries.id"), unique=True
+    )
+    description: Mapped[str] = mapped_column(Text, default="")
+    external_ref: Mapped[str | None] = mapped_column(String(200), index=True)
+    metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", default=dict)
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
 
 class IdempotencyRecord(Base):

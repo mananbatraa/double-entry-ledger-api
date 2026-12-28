@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from ledger import metrics
-from ledger.api import keys, reconciliations, webhooks
+from ledger.api import holds, keys, reconciliations, webhooks
 from ledger.api.deps import document_scopes
 from ledger.api.routes import health, router
 from ledger.config import Settings, get_settings
@@ -65,7 +65,7 @@ async def _db_error(_: Request, exc: Exception) -> JSONResponse:
 
 
 # Before any app includes the routers: FastAPI builds its route table from these objects.
-for _router in (router, webhooks.router, reconciliations.router, keys.router):
+for _router in (router, holds.router, webhooks.router, reconciliations.router, keys.router):
     document_scopes(_router)
 
 
@@ -88,6 +88,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         version="0.1.0",
         description=(
             "Balanced journal entries, immutable postings, concurrency-safe balances, "
+            "authorization holds, "
             "idempotency keys, signed webhooks and statement reconciliation. "
             "Amounts are integers in minor units. Every /v1 route needs an API key "
             "(`Authorization: Bearer ldgr_...`) holding the scope the route lists."
@@ -102,6 +103,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.add_exception_handler(DBAPIError, _db_error)
     app.include_router(health)
     app.include_router(router)
+    app.include_router(holds.router)
     app.include_router(webhooks.router)
     app.include_router(reconciliations.router)
     app.include_router(keys.router)

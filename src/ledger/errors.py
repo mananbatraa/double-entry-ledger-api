@@ -57,6 +57,16 @@ class AlreadyReversed(Conflict):
     title = "Journal entry was already reversed"
 
 
+class HoldNotPending(Conflict):
+    code = "hold_not_pending"
+    title = "Hold was already captured or voided"
+
+
+class HoldExpired(Conflict):
+    code = "hold_expired"
+    title = "Hold has expired"
+
+
 class IdempotencyKeyReused(LedgerError):
     status_code = 422
     code = "idempotency_key_reused"
