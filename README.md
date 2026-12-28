@@ -10,7 +10,7 @@ concurrent writers, every money-moving request is safe to retry with an
 written by a transactional outbox. A **reconciliation** job matches external bank or
 processor statements (CSV) against the ledger and records every exception.
 
-> Status: feature-complete for this build: core ledger, idempotency, signed webhooks with
+> Status: feature-complete for this build: core ledger, authorization holds, idempotency, signed webhooks with
 > per-endpoint fairness and circuit breakers, statement reconciliation, Prometheus
 > metrics with tested alert rules and a Grafana dashboard, and scoped API keys. Build notes in
 > [PROGRESS.md](PROGRESS.md).
@@ -22,6 +22,7 @@ processor statements (CSV) against the ledger and records every exception.
 | Who may move money | Every `/v1` route needs a scoped API key (`ledger:read`, `ledger:write`, `webhooks:*`, `reconciliation:*`, `api_keys:manage`); only a SHA-256 digest is stored, revocation is immediate, and idempotency keys are namespaced per API key |
 | Entries must balance | Validated in Python **and** by a deferred Postgres constraint trigger checked at `COMMIT`, per currency |
 | History is immutable | `UPDATE`/`DELETE` on `journal_entries` and `postings` are rejected by triggers; corrections are **reversal entries** |
+| Authorize now, capture later | **Holds** reserve funds on an account (`available = balance - held`); full or partial capture, void, automatic expiry; the no-overdraft `CHECK` counts reserved money as spent |
 | Concurrent balance updates | Touched account rows are locked `FOR UPDATE` in ascending id order (no deadlocks), plus a `CHECK` constraint that forbids overdraft |
 | Retries | `Idempotency-Key` header: exactly-once execution, stored response replayed, key reuse with a different body rejected |
 | Currency safety | Integer minor units only; composite FK `(account_id, currency)` makes a posting in the wrong currency impossible |
@@ -69,6 +70,8 @@ erDiagram
     accounts ||--o{ postings : "has"
     journal_entries ||--|{ postings : "2+ balanced"
     journal_entries |o--o| journal_entries : "reverses"
+    accounts ||--o{ holds : "reserves funds of"
+    holds |o--o| journal_entries : "captured as"
     accounts {
         uuid id PK
         text code UK
@@ -78,6 +81,7 @@ erDiagram
         bool allow_negative
         bigint debit_total
         bigint credit_total
+        bigint held_total "sum of pending holds"
         bigint version
     }
     journal_entries {
@@ -95,6 +99,16 @@ erDiagram
         enum direction
         bigint amount "> 0"
         char3 currency
+    }
+    holds {
+        uuid id PK
+        uuid source_account_id FK
+        uuid destination_account_id FK
+        bigint amount "> 0"
+        enum status "pending|captured|voided|expired"
+        bigint captured_amount "1..amount"
+        uuid entry_id FK "set by capture"
+        timestamptz expires_at
     }
     idempotency_keys {
         text scope PK
@@ -197,9 +211,13 @@ column says which. `/healthz`, `/readyz`, `/metrics` and `/docs` are open.
 | `POST` | `/v1/entries` | balanced journal entry, any number of legs and currencies; **key required** |
 | `POST` | `/v1/transfers` | convenience two-leg entry between same-normal-side accounts; **key required** |
 | `POST` | `/v1/entries/{id}/reverse` | mirror-image entry; one reversal per entry; **key required** |
+| `POST` | `/v1/holds` | reserve funds on the source account, `expires_in_seconds` optional; **key required** |
+| `POST` | `/v1/holds/{id}/capture` | post the transfer for all or part (`amount`), release the rest; **key required** |
+| `POST` | `/v1/holds/{id}/void` | release without moving money; **key required** |
+| `GET` | `/v1/holds`, `/v1/holds/{id}` | filter by `account_id` (the source), `status`, `external_ref` |
 | `GET` | `/v1/entries`, `/v1/entries/{id}` | filter by `account_id`, `external_ref` |
 | `GET` | `/v1/reports/trial-balance` | debits vs credits per currency |
-| `GET` | `/v1/reports/integrity` | recompute cached balances from postings |
+| `GET` | `/v1/reports/integrity` | recompute cached balances from postings, and held totals from pending holds |
 | `POST` | `/v1/webhook-endpoints` | register a URL (+ optional `event_types`); response has the signing `secret`, shown only here |
 | `GET`/`PATCH` | `/v1/webhook-endpoints[/{id}]` | list, read, change URL/types, enable/disable |
 | `POST` | `/v1/webhook-endpoints/{id}/rotate-secret` | new secret; old one keeps signing for the grace period |
@@ -229,7 +247,7 @@ Interactive docs at `/docs`. Errors are [RFC 9457](https://www.rfc-editor.org/rf
   "title": "Account balance would go negative",
   "status": 422,
   "detail": "account customer:42:wallet has balance 4000 USD; this entry would take it to -1000",
-  "extra": {"account_id": "…", "balance": 4000}
+  "extra": {"account_id": "…", "balance": 4000, "held": 0, "available": 4000}
 }
 ```
 
@@ -242,7 +260,7 @@ match, a 12-hex-char public id that finds the row, and 256 random bits.
 | Scope | Grants |
 |---|---|
 | `ledger:read` | accounts, balances, postings, entries, reports, the event log |
-| `ledger:write` | create accounts; post entries, transfers and reversals |
+| `ledger:write` | create accounts; post entries, transfers and reversals; create, capture and void holds |
 | `webhooks:read` / `webhooks:write` | read endpoints and deliveries / create, change, rotate, ping, reset, redeliver |
 | `reconciliation:read` / `reconciliation:write` | read runs, items, reports / upload statements |
 | `api_keys:manage` | create, list and revoke keys, only with scopes the caller holds itself |
@@ -293,9 +311,58 @@ curl -s localhost:8000/v1/entries -H "$H" -H 'content-type: application/json' \
         {"account_id":"<wallet>","direction":"credit","amount":10000,"currency":"USD"}]}'
 ```
 
+## Holds (authorize, then capture)
+
+A card payment, a hotel deposit or a marketplace order is not one movement of money: the
+funds are reserved first and moved later, for the same amount or less, or never.
+
+```bash
+# reserve $60.00 of the wallet for an order; balance stays 10000, available drops to 4000
+curl -s localhost:8000/v1/holds -H "$H" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: order-9-auth' \
+  -d '{"source_account_id":"<wallet>","destination_account_id":"<merchant>",
+       "amount":6000,"expires_in_seconds":86400,"external_ref":"order-9"}'
+
+# ship part of it: $45.00 moves, the other $15.00 is available again
+curl -s localhost:8000/v1/holds/<hold>/capture -H "$H" -H 'content-type: application/json' \
+  -H 'Idempotency-Key: order-9-capture' -d '{"amount":4500}'
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: POST /v1/holds<br/>held += amount
+    pending --> captured: capture<br/>posts an entry, releases the rest
+    pending --> voided: void
+    pending --> expired: expires_at passed
+    captured --> [*]
+    voided --> [*]
+    expired --> [*]
+```
+
+- **Not a journal entry.** A hold changes no balance, so it never shows up in postings,
+  statements, reconciliation or the trial balance. Only the capture posts an entry (undo
+  it with a normal reversal, which is a refund).
+- **Reserved money is protected in the database too.** Every account row carries
+  `held_total`; the overdraft `CHECK` requires `balance >= held_total`, so no entry,
+  reversal or second hold can spend it, not even raw SQL. `ledger verify` recomputes
+  `held_total` from the pending holds.
+- **Exactly one ending.** Capture, void and expiry lock the hold row first; whoever comes
+  second gets `409 hold_not_pending` (with the `entry_id` if it was captured) or
+  `409 hold_expired`. A trigger rejects changing a resolved hold or the terms of a pending
+  one, and deleting any.
+- **Expiry does not depend on a cron job being on time.** A hold past `expires_at` (judged
+  by the database's clock) can no longer be captured, swept or not, and a payment that
+  finds the account short releases that account's overdue holds before giving up.
+  `ledger expire-holds` (`--interval 5` keeps it running; compose does) returns the rest
+  and sends the `hold.expired` events. Any number can run: rows are taken with
+  `SKIP LOCKED`.
+- **Refused early.** Both accounts must share a currency and a normal side, as for a
+  transfer, and that is checked when the hold is made, not when it is captured.
+
 ## Webhooks
 
-Event types: `account.created`, `entry.posted`, `entry.reversed`,
+Event types: `account.created`, `entry.posted`, `entry.reversed`, `hold.created`,
+`hold.captured`, `hold.voided`, `hold.expired`,
 `reconciliation.completed` (plus `ping` on request).
 An endpoint with an empty `event_types` list gets all of them.
 
@@ -459,7 +526,7 @@ duplicate references described in pass 1).
 ## Observability
 
 Prometheus metrics at `GET /metrics` on the API and on `:9101/metrics` of the webhook
-worker, 14 alert rules with promtool unit tests, a [runbook](docs/runbook.md) section per
+worker, 15 alert rules with promtool unit tests, a [runbook](docs/runbook.md) section per
 alert, and a provisioned Grafana dashboard:
 
 ```bash
@@ -482,6 +549,7 @@ or disable the broken endpoint (see the [runbook](docs/runbook.md#ledgerwebhookb
 | `ledger_http_request_duration_seconds` | histogram | `method`, `route` | ASGI middleware |
 | `ledger_entries_total` | counter | `kind` (posted, reversal) | on commit |
 | `ledger_volume_minor_units_total` | counter | `currency` | on commit (sum of debits) |
+| `ledger_holds_total` | counter | `event` (created, captured, voided, expired) | on commit |
 | `ledger_events_total` | counter | `type` | on commit (outbox writes) |
 | `ledger_idempotent_replays_total` | counter | `scope` (ids replaced by `{id}`) | idempotency executor |
 | `ledger_auth_failures_total` | counter | `reason` (missing, malformed, unknown, revoked, expired, insufficient_scope) | API key check |
@@ -496,6 +564,7 @@ or disable the broken endpoint (see the [runbook](docs/runbook.md#ledgerwebhookb
 | `ledger_webhook_worker_errors_total` | counter | | worker loop |
 | `ledger_webhook_pending_deliveries`, `ledger_webhook_due_deliveries` | gauge | | Postgres, at scrape time |
 | `ledger_webhook_oldest_pending_age_seconds`, `ledger_webhook_delivery_lag_seconds` | gauge | | Postgres, at scrape time |
+| `ledger_holds_pending`, `ledger_hold_expiry_lag_seconds` | gauge | | Postgres, at scrape time |
 | `ledger_webhook_endpoints` | gauge | `enabled` | Postgres, at scrape time |
 | `ledger_webhook_held_deliveries`, `ledger_webhook_open_circuits` | gauge | | Postgres, at scrape time |
 | `ledger_webhook_circuit_transitions_total` | counter | `to` (open, closed) | worker |
@@ -526,6 +595,7 @@ burn rates as in the Google SRE workbook):
 | `LedgerAPIErrorBudgetBurnSlow` | ticket | above 6x budget over 6h and 30m, for 15m |
 | `LedgerAPIHighLatency` | ticket | p99 of a POST route above 1s for 10m |
 | `LedgerTransactionContention` | ticket | any transaction exhausted its conflict retries in 10m |
+| `LedgerHoldExpiryStalled` | ticket | a hold is more than 10m past its deadline and still pending, for 5m |
 | `LedgerStateScrapeFailing` | ticket | the scrape-time queue queries fail for 5m |
 | `LedgerWebhookWorkerDown` | page | worker target down or missing for 2m |
 | `LedgerWebhookWorkerStalled` | page | worker up but no completed poll for 2m |
@@ -549,9 +619,9 @@ evaluates on the live stack (`scripts/monitoring-check.sh`).
 
 ```bash
 docker compose up --build          # Postgres, migrations, API on :8000, webhook worker,
-                                   # reference receiver on :9000
+                                   # hold sweeper, reference receiver on :9000
 ./scripts/smoke.sh                 # end-to-end check: API keys (401/403/revoke), a signed
-                                   # webhook (after a 503 retry), a statement reconciliation
+                                   # webhook (after a 503 retry), holds, a statement reconciliation
 docker compose exec api ledger verify
 ```
 
@@ -564,6 +634,7 @@ uv run ledger migrate
 uv run ledger api-keys create --name dev --scope all   # keep the printed key
 uv run ledger serve --port 8000
 uv run ledger webhooks-worker       # in another shell; --once processes one batch
+uv run ledger expire-holds --interval 5   # likewise; without --interval it sweeps once
 ```
 
 Configuration is read from environment variables (or a `.env` file; `.env.example` lists
@@ -582,6 +653,8 @@ setting with its real default.
 | `LEDGER_METRICS_ENABLED` | `true` | serve `/metrics` on the API and count requests |
 | `LEDGER_AUTH_ENABLED` | `true` | require an API key on every `/v1` route (`false`: local experiments only) |
 | `LEDGER_API_KEY_TOUCH_INTERVAL_SECONDS` | `60` | `last_used_at` on a key is refreshed at most this often |
+| `LEDGER_HOLD_DEFAULT_TTL_SECONDS` | `604800` | lifetime of a hold that does not ask for one (7 days) |
+| `LEDGER_HOLD_MAX_TTL_SECONDS` | `2592000` | longest lifetime a hold may ask for (30 days) |
 | `LEDGER_WEBHOOK_ALLOW_HTTP` | `false` | accept plain `http` endpoint URLs (development only) |
 | `LEDGER_WEBHOOK_MAX_ATTEMPTS` | `8` | attempts per delivery before it is `dead` |
 | `LEDGER_WEBHOOK_BACKOFF_BASE_SECONDS` | `5` | retry n waits about `base * 2^(n-1)` (half jittered) |
@@ -611,7 +684,7 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-368 tests (pytest cases, counting parametrized ones), run against real Postgres (the
+414 tests (pytest cases, counting parametrized ones), run against real Postgres (the
 triggers, locks and constraints under test only exist there):
 
 | Suite | What it proves |
@@ -619,6 +692,7 @@ triggers, locks and constraints under test only exist there):
 | `test_domain.py` | Hypothesis: constructed balanced entries always validate; perturbing any amount always unbalances; a reversal is balanced and exactly cancels |
 | `test_properties.py` | Model-based Hypothesis test: random sequences of multi-leg entries and reversals against Postgres agree with an in-memory model after **every** step; trial balance always zero; historical balance equals current |
 | `test_concurrency.py` | 16 threads x 40 random multi-leg entries in random leg order: no overdraft, money conserved, no deadlock escapes; 30 threads racing to spend one balance: exactly one wins |
+| `test_holds.py` | Capture, partial capture, void, expiry, refunds; reserved money refused to transfers, reversals and other holds; overdue holds never capture and never block spending; raw SQL cannot tamper with a hold; 20 racing holds, capture vs void races with **one winner**, mixed load with two sweepers and **no deadlock retries allowed**; Hypothesis: random sequences agree with a model after every step; API, events, metrics, CLI |
 | `test_auth.py` | Every `/v1` operation in the OpenAPI document declares a scope and **answers 401 without a key** (mutation-checked); missing/malformed/unknown/wrong-secret/revoked/expired keys all `401` with one body; `403` per scope; auth before body validation; idempotency keys per API key; keys only grant scopes their creator holds; only the digest is stored; `last_used_at` throttling; CLI create/list/revoke |
 | `test_idempotency.py` | Replays, key reuse rejected, failures not cached, **20 concurrent duplicates move money exactly once** |
 | `test_db_guards.py` | Raw SQL cannot update/delete journal rows, insert an unbalanced entry, post in the wrong currency or overdraw |
@@ -738,6 +812,10 @@ alone handles 50,000 lines in 171 ms.
   Postgres (see Benchmarks).
 - **Reversals, not edits.** A mistaken entry is undone by its mirror image, linked through
   a unique `reverses_entry_id`, which also blocks double reversal at the database level.
+- **Holds beside the journal, not in it.** The textbook alternative posts each
+  authorization to a "pending" account and reverses it later, which doubles the immutable
+  history for money that never moved and leaves two balances to explain. One counter on
+  the already-locked account row keeps the spend check O(1).
 - **Integers in minor units** everywhere; `bigint` overflow is checked before writing.
 - **Outbox in Postgres, not a broker.** The event must commit atomically with the money
   movement, and the ledger already has Postgres. `SKIP LOCKED` makes the table a
@@ -771,7 +849,8 @@ alone handles 50,000 lines in 171 ms.
 ```
 src/ledger/
   domain.py          pure double-entry rules (property-tested)
-  services/ledger.py accounts, entries, transfers, reversals, reports
+  services/          ledger.py (accounts, entries, transfers, reversals, reports),
+                     holds.py (authorize, capture, void), hold_release.py (expiry)
   idempotency.py     exactly-once execution of keyed requests (per API key)
   auth.py            API keys: generation, digest, scopes, authenticate
   reconciliation/    statement.py (CSV parser), matching.py (pure 3-pass matcher),
@@ -782,7 +861,7 @@ src/ledger/
   db.py              engine, sessions, retrying transaction runner
   models.py          SQLAlchemy models
   api/               FastAPI app, routes, schemas, problem+json errors
-  cli.py             ledger serve | migrate | verify | purge-idempotency-keys | webhooks-worker | reconcile | api-keys
+  cli.py             ledger serve | migrate | verify | purge-idempotency-keys | expire-holds | webhooks-worker | reconcile | api-keys
 migrations/          Alembic (schema + triggers)
 deploy/prometheus/   prometheus.yml, rules/ledger.yml, tests/ledger.test.yml (promtool)
 deploy/grafana/      provisioning + generated dashboard (scripts/gen_dashboard.py)

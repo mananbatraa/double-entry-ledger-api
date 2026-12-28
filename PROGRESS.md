@@ -156,9 +156,24 @@ Handoff notes between build runs (slot Dec 9-10 2026).
 - Benchmark: auth costs ~12% keyed-transfer throughput (no key cache, so revocation is
   immediate).
 
+### Improvement run (Dec 28, 1:20 PM): authorization holds
+- Two-phase transfers: `POST /v1/holds`, `/capture` (full or partial, rest released),
+  `/void`, list/get. `accounts.held_total` + `available`; the overdraft check (service and
+  `CHECK`) is now `balance >= held_total`. Migration 0006 (`holds`, guard trigger: terms
+  immutable, resolved once, no delete).
+- Lock order: hold row, then accounts by id. `post_entry` on a short account releases that
+  account's overdue holds while owning the account row, so it takes them with
+  `SKIP LOCKED` (waiting there deadlocks: the mixed-load test catches it).
+- `ledger expire-holds [--interval N]`, compose service `hold-sweeper`; events
+  `hold.created|captured|voided|expired`; metrics `ledger_holds_total{event}`,
+  `ledger_holds_pending`, `ledger_hold_expiry_lag_seconds`; alert
+  `LedgerHoldExpiryStalled` with promtool test and runbook section.
+- `verify` also checks `held_total`, and the CLI now reads one `REPEATABLE READ` snapshot
+  (before, writes committed between its queries could be reported as drift).
+
 ## Test status
-- 368 tests passing locally (`uv run pytest`, ~45 s), ruff + format + mypy strict clean.
-- promtool: 20 rules (6 recording, 14 alerts), rule tests SUCCESS (CI `rules` job).
+- 414 tests passing locally (`uv run pytest`, ~60 s), ruff + format + mypy strict clean.
+- promtool: 21 rules (6 recording, 15 alerts), rule tests SUCCESS (CI `rules` job).
 - Smoke passed in run 5 against API, worker and receiver; no runtime code changed since.
 - CI green on 82bc431 (lint, test, promtool rules, compose-smoke incl. monitoring check).
 
@@ -170,3 +185,4 @@ Slot finished (Dec 9-10). Ideas for later, not scheduled:
    adjusting entry that settled it).
 3. Resource-level grants for API keys (restrict a key to some accounts), and an optional
    1-2 s verified-key cache to win back the ~12% auth overhead.
+4. Holds: incremental authorization, several captures per hold, a Grafana panel.
