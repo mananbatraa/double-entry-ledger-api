@@ -50,6 +50,16 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
 
+  # Releases holds whose deadline has passed and queues their hold.expired events.
+  hold-sweeper:
+    image: double-entry-ledger-api:local
+    build: .
+    command: ["ledger", "expire-holds", "--interval", "2"]
+    environment:
+      LEDGER_DATABASE_URL: postgresql+psycopg://ledger:ledger@postgres:5432/ledger
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
   # Reference receiver (src/ledger/webhooks/receiver.py): verifies signatures, dedupes,
   # and answers 503 to its first request so the smoke test exercises a retry.
   webhook-receiver:

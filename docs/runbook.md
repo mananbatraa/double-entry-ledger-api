@@ -125,6 +125,19 @@ outcome" separates `http_error` (receiver answered non-2xx) from `network_error`
 `POST /v1/webhook-deliveries/{id}/redeliver`. Deliveries cancelled because an operator
 disabled the endpoint do not count.
 
+## LedgerHoldExpiryStalled
+
+**Ticket.** A hold is more than 10 minutes past `expires_at` and still pending, so nothing
+is running `ledger expire-holds`, or it is failing. Customers are not blocked from
+spending: an expired hold cannot be captured, and a payment that needs the money releases
+it. But `available` reads too low and `hold.expired` events are late.
+
+1. Is the sweeper up (`docker compose ps hold-sweeper`), and what do its logs say? It
+   retries after a database error, logged as "hold expiry sweep failed".
+2. Catch up by hand with `ledger expire-holds`; it is safe next to a running sweeper.
+3. If it runs and still lags, a long transaction is probably holding the account rows:
+   look for old `xact_start` values in `pg_stat_activity`.
+
 ## LedgerReconciliationExceptions
 
 **Ticket.** A statement reconciliation finished with exceptions. Open the run

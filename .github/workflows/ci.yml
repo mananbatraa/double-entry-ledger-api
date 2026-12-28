@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose up -d --build --wait api webhook-worker webhook-receiver
+      - run: docker compose up -d --build --wait api webhook-worker webhook-receiver hold-sweeper
       - run: ./scripts/smoke.sh
       - run: docker compose exec -T api ledger verify
       - name: monitoring profile (Prometheus targets, rules, dashboard queries, Grafana)

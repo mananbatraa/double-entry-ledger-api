@@ -335,6 +335,29 @@ tests:
         alertname: LedgerWebhookDeliveriesDead
         exp_alerts: []
 
+  # ---------------------------------------------------------------------- holds
+  - name: hold expiry stalled, but not after a short sweeper restart
+    interval: 1m
+    input_series:
+      # Late by up to 8 minutes, recovers, then the sweeper stops for good.
+      - series: ledger_hold_expiry_lag_seconds{instance="a"}
+        values: "0+60x8 0x11 0+60x40"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LedgerHoldExpiryStalled
+        exp_alerts: []
+      - eval_time: 34m
+        alertname: LedgerHoldExpiryStalled
+        exp_alerts: []
+      - eval_time: 41m
+        alertname: LedgerHoldExpiryStalled
+        exp_alerts:
+          - exp_labels: { severity: ticket }
+            exp_annotations:
+              summary: Expired holds are not being released
+              description: The most overdue hold should have expired 20m 0s ago.
+              runbook: docs/runbook.md#ledgerholdexpirystalled
+
   # ------------------------------------------------------------- reconciliation
   - name: reconciliation exceptions
     interval: 1m

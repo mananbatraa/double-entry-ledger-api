@@ -168,6 +168,17 @@ groups:
           description: "{{ $value | humanize }} delivery(ies) went dead in 30 minutes (attempts exhausted or 410 Gone)."
           runbook: docs/runbook.md#ledgerwebhookdeliveriesdead
 
+  - name: ledger-holds
+    rules:
+      - alert: LedgerHoldExpiryStalled
+        expr: max(ledger_hold_expiry_lag_seconds) > 600
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: Expired holds are not being released
+          description: The most overdue hold should have expired {{ $value | humanizeDuration }} ago.
+          runbook: docs/runbook.md#ledgerholdexpirystalled
+
   - name: ledger-reconciliation
     rules:
       - alert: LedgerReconciliationExceptions

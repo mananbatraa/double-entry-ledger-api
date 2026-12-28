@@ -62,6 +62,28 @@ code=$(curl -s "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$API/v1/tran
   -d "{\"source_account_id\":\"$bob\",\"destination_account_id\":\"$alice\",\"amount\":999999}")
 [ "$code" = 422 ] || fail "overdraft should be 422, got $code"
 
+# Holds: reserve 5000 of alice's 7500, capture 2000 of it; a 1-second hold is released by
+# the sweeper without anyone touching the account.
+avail() { curl -fsS "${AUTH[@]}" "$API/v1/accounts/$alice" | field "['available']"; }
+hold_body() { echo "{\"source_account_id\":\"$alice\",\"destination_account_id\":\"$bob\",\"amount\":$1,\"expires_in_seconds\":$2}"; }
+hold=$(post /v1/holds "$(hold_body 5000 3600)" -H "Idempotency-Key: h-$run" | field "['id']")
+[ "$(avail)" = 2500 ] || fail "hold should leave 2500 available, got $(avail)"
+code=$(status "${AUTH[@]}" -X POST "$API/v1/transfers" -H 'content-type: application/json' \
+  -H "Idempotency-Key: held-$run" \
+  -d "{\"source_account_id\":\"$alice\",\"destination_account_id\":\"$bob\",\"amount\":2501}")
+[ "$code" = 422 ] || fail "spending held funds should be 422, got $code"
+captured=$(post "/v1/holds/$hold/capture" '{"amount":2000}' -H "Idempotency-Key: c-$run" | field "['status']")
+[ "$captured" = captured ] || fail "capture: $captured"
+[ "$(avail)" = 5500 ] || fail "capture should release the rest, got $(avail)"
+short=$(post /v1/holds "$(hold_body 100 1)" -H "Idempotency-Key: hx-$run" | field "['id']")
+for _ in $(seq 1 30); do
+  state=$(curl -fsS "${AUTH[@]}" "$API/v1/holds/$short" | field "['status']")
+  [ "$state" = expired ] && break
+  sleep 1
+done
+[ "$state" = expired ] || fail "hold was not expired by the sweeper: $state"
+[ "$(avail)" = 5500 ] || fail "expiry should release the hold, got $(avail)"
+
 [ "$(curl -fsS "${AUTH[@]}" "$API/v1/reports/trial-balance" | field "['balanced']")" = True ] || fail "trial balance"
 [ "$(curl -fsS "${AUTH[@]}" "$API/v1/reports/integrity" | field "['ok']")" = True ] || fail "integrity"
 # The transfer's entry.posted event reaches the receiver, signed, despite its first 503.
@@ -97,6 +119,8 @@ has '^ledger_http_requests_total\{.*route="/v1/transfers".*status="201"\} [1-9]'
 has '^ledger_entries_total\{kind="posted"\} [1-9]'
 has '^ledger_idempotent_replays_total\{scope="POST /v1/transfers"\} [1-9]'
 has '^ledger_reconciliations_total\{status="exceptions"\} [1-9]'
+has '^ledger_holds_total\{event="captured"\} [1-9]'
+has '^ledger_hold_expiry_lag_seconds '
 has '^ledger_state_scrape_success 1'
 has '^ledger_webhook_pending_deliveries '
 has '^ledger_webhook_open_circuits 0'
