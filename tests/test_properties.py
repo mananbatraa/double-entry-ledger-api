@@ -10,7 +10,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from ledger.db import Database
-from ledger.domain import AccountType, Direction, PostingSpec, signed_balance
+from ledger.domain import AccountType, Direction, PostingSpec, reversal_of, signed_balance
 from ledger.errors import AlreadyReversed, Conflict, InsufficientFunds
 from ledger.services import ledger as svc
 from tests.conftest import truncate
@@ -25,13 +25,16 @@ CHART = [
     (AccountType.EXPENSE, False),
 ]
 
+#: Entry dates are days from today, so the test means the same thing whenever it runs.
+DAYS = st.integers(-20, 20)
+
 post_op = st.tuples(
     st.just("post"),
     st.lists(
         st.tuples(st.integers(0, len(CHART) - 1), st.integers(1, 500)), min_size=1, max_size=3
     ),
     st.lists(st.tuples(st.integers(0, len(CHART) - 1), st.integers(0, 2)), min_size=1, max_size=3),
-    st.integers(1, 28),
+    DAYS,
 )
 reverse_op = st.tuples(st.just("reverse"), st.integers(0, 50))
 ops = st.lists(st.one_of(post_op, post_op, reverse_op), min_size=1, max_size=25)
@@ -57,6 +60,9 @@ def test_ledger_matches_model(db: Database, operations: list[tuple]) -> None:  #
     model = {a.id: [0, 0] for a in accounts}  # debit, credit totals
     entries: list[tuple] = []  # type: ignore[type-arg]  # (id, postings, reversed?)
     reversed_ids: set[object] = set()
+    today = dt.datetime.now(dt.UTC).date()
+    history: list[tuple[dt.date, list[PostingSpec]]] = []  # every posting by effective date
+    dates: dict[object, dt.date] = {}  # entry id -> effective date
 
     def allowed(new: dict[object, list[int]]) -> bool:
         for a in accounts:
@@ -87,11 +93,10 @@ def test_ledger_matches_model(db: Database, operations: list[tuple]) -> None:  #
             new = {k: list(v) for k, v in model.items()}
             for p in postings:
                 new[p.account_id][0 if p.direction is Direction.DEBIT else 1] += p.amount
+            on = today + dt.timedelta(days=day)
             try:
                 entry = db.transact(
-                    lambda s, p=postings, d=day: svc.post_entry(
-                        s, postings=p, effective_date=dt.date(2026, 12, d)
-                    )
+                    lambda s, p=postings, d=on: svc.post_entry(s, postings=p, effective_date=d)
                 )
             except InsufficientFunds:
                 assert not allowed(new)
@@ -99,6 +104,8 @@ def test_ledger_matches_model(db: Database, operations: list[tuple]) -> None:  #
             assert allowed(new)
             model = new
             entries.append((entry.id, postings, False))
+            dates[entry.id] = on
+            history.append((on, postings))
         else:
             if not entries:
                 continue
@@ -123,6 +130,8 @@ def test_ledger_matches_model(db: Database, operations: list[tuple]) -> None:  #
             reversed_ids.add(entry_id)
             model = new
             entries.append((rev.id, [], True))
+            assert rev.effective_date >= max(today, dates[entry_id])
+            history.append((rev.effective_date, reversal_of(postings)))
 
         with db.session() as s:
             for a in accounts:
@@ -134,7 +143,17 @@ def test_ledger_matches_model(db: Database, operations: list[tuple]) -> None:  #
 
     with db.session() as s:
         assert svc.verify_integrity(s).ok
-        # Historical balance at the end of the month equals the current balance.
-        for a in accounts:
-            hist = svc.balance_as_of(s, a.id, dt.date(2026, 12, 31))
-            assert [hist.debit_total, hist.credit_total] == model[a.id]
+        # Historical balances, on the first, middle and last dates used, are exactly the
+        # postings in effect by then; on the last one that is the current balance.
+        used = sorted({d for d, _ in history} | {today})
+        for as_of in {used[0], used[len(used) // 2], used[-1]}:
+            for a in accounts:
+                want = [0, 0]
+                for d, specs in history:
+                    for p in specs:
+                        if d <= as_of and p.account_id == a.id:
+                            want[0 if p.direction is Direction.DEBIT else 1] += p.amount
+                hist = svc.balance_as_of(s, a.id, as_of)
+                assert [hist.debit_total, hist.credit_total] == want
+                if as_of == used[-1]:
+                    assert want == model[a.id]
