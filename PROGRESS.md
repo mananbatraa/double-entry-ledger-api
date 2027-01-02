@@ -171,8 +171,18 @@ Handoff notes between build runs (slot Dec 9-10 2026).
 - `verify` also checks `held_total`, and the CLI now reads one `REPEATABLE READ` snapshot
   (before, writes committed between its queries could be reported as drift).
 
+### Improvement run (Jan 2): reversal dates
+- `test_ledger_matches_model` started failing on Jan 1: it compared the balance as of a
+  hardcoded Dec 31 2026 with the current one, while reversals are dated today. Dates in it
+  are now relative to today, and it checks `as_of` balances on three dates, not one.
+- The same look found a product bug: reversing an entry dated in the future was dated
+  today, so `as_of` balances in between showed the money leaving before it arrived (-100
+  on a no-overdraft account). A reversal now defaults to the later of today and the
+  original's date, and an explicit earlier date is a 422. Migration 0007 adds an insert
+  trigger with the same rule; reversals already stored are not rewritten.
+
 ## Test status
-- 414 tests passing locally (`uv run pytest`, ~60 s), ruff + format + mypy strict clean.
+- 417 tests passing locally (`uv run pytest`, ~60 s), ruff + format + mypy strict clean.
 - promtool: 21 rules (6 recording, 15 alerts), rule tests SUCCESS (CI `rules` job).
 - Smoke passed in run 5 against API, worker and receiver; no runtime code changed since.
 - CI green on 82bc431 (lint, test, promtool rules, compose-smoke incl. monitoring check).

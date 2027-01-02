@@ -86,7 +86,11 @@ class TransferCreate(_In):
 
 class ReversalCreate(_In):
     description: Annotated[str, StringConstraints(max_length=1000)] | None = None
-    effective_date: dt.date | None = None
+    effective_date: dt.date | None = Field(
+        default=None,
+        description="Not before the original entry's date. Default: today, or the original's "
+        "date if that is in the future",
+    )
     metadata: Metadata
 
 

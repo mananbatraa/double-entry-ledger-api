@@ -118,6 +118,13 @@ def test_entry_lifecycle(client: TestClient) -> None:
     listed = client.get("/v1/entries", params={"external_ref": "stmt-1"}).json()
     assert [e["id"] for e in listed["data"]] == [entry["id"]]
 
+    early = client.post(
+        f"/v1/entries/{entry['id']}/reverse", headers=key(), json={"effective_date": "2026-11-30"}
+    )
+    assert early.status_code == 422
+    assert early.json()["type"].endswith("/validation_failed")
+    assert early.json()["extra"] == {"original_effective_date": "2026-12-01"}
+
     rev = client.post(f"/v1/entries/{entry['id']}/reverse", headers=key())
     assert rev.status_code == 201
     assert rev.json()["reverses_entry_id"] == entry["id"]

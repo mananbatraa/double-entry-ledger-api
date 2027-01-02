@@ -197,6 +197,51 @@ def test_reversal_respects_overdraft(db: Database, factory: Factory) -> None:
         db.transact(lambda s: svc.reverse_entry(s, dep.id))
 
 
+def test_reversing_a_future_entry_waits_for_its_date(db: Database, factory: Factory) -> None:
+    """Dated today, the reversal would take the money out weeks before it arrived, and the
+    balance as of any day in between would be negative on a no-overdraft account."""
+    cash, alice = factory.account(type=AccountType.ASSET), factory.account()
+    due = dt.datetime.now(dt.UTC).date() + dt.timedelta(days=30)
+    entry = db.transact(
+        lambda s: svc.post_entry(
+            s,
+            postings=[PostingSpec(cash.id, D, 70, "USD"), PostingSpec(alice.id, C, 70, "USD")],
+            effective_date=due,
+        )
+    )
+    rev = db.transact(lambda s: svc.reverse_entry(s, entry.id))
+    assert rev.effective_date == due
+    with db.session() as s:
+        for days in (-29, -1, 0, 1):
+            as_of = due + dt.timedelta(days=days)
+            assert svc.balance_as_of(s, alice.id, as_of).balance == 0
+
+
+def test_reversal_date_defaults_to_today_and_cannot_predate_the_entry(
+    db: Database, factory: Factory
+) -> None:
+    cash, alice = factory.account(type=AccountType.ASSET), factory.account()
+    day = dt.date(2026, 12, 10)
+
+    def post() -> uuid.UUID:
+        legs = [PostingSpec(cash.id, D, 70, "USD"), PostingSpec(alice.id, C, 70, "USD")]
+        return db.transact(lambda s: svc.post_entry(s, postings=legs, effective_date=day)).id
+
+    first, second = post(), post()
+    before = dt.datetime.now(dt.UTC).date()
+    rev = db.transact(lambda s: svc.reverse_entry(s, first))
+    assert before <= rev.effective_date <= dt.datetime.now(dt.UTC).date()
+
+    with pytest.raises(ValidationFailed, match="before the entry it reverses") as err:
+        db.transact(
+            lambda s: svc.reverse_entry(s, second, effective_date=day - dt.timedelta(days=1))
+        )
+    assert err.value.extra == {"original_effective_date": "2026-12-10"}
+    # The same day is fine: that voids the entry as if it never happened.
+    same_day = db.transact(lambda s: svc.reverse_entry(s, second, effective_date=day))
+    assert same_day.effective_date == day
+
+
 def test_balance_as_of_uses_effective_date(db: Database, factory: Factory) -> None:
     cash = factory.account(type=AccountType.ASSET)
     alice = factory.account()

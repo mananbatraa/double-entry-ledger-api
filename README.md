@@ -210,7 +210,7 @@ column says which. `/healthz`, `/readyz`, `/metrics` and `/docs` are open.
 | `GET` | `/v1/accounts/{id}/postings` | account statement, cursor pagination |
 | `POST` | `/v1/entries` | balanced journal entry, any number of legs and currencies; **key required** |
 | `POST` | `/v1/transfers` | convenience two-leg entry between same-normal-side accounts; **key required** |
-| `POST` | `/v1/entries/{id}/reverse` | mirror-image entry; one reversal per entry; **key required** |
+| `POST` | `/v1/entries/{id}/reverse` | mirror-image entry; one reversal per entry; optional `effective_date`, never before the original's (default: today, or the original's date if later); **key required** |
 | `POST` | `/v1/holds` | reserve funds on the source account, `expires_in_seconds` optional; **key required** |
 | `POST` | `/v1/holds/{id}/capture` | post the transfer for all or part (`amount`), release the rest; **key required** |
 | `POST` | `/v1/holds/{id}/void` | release without moving money; **key required** |
@@ -684,13 +684,13 @@ uv run pytest            # creates a throwaway database, migrates it, runs every
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-414 tests (pytest cases, counting parametrized ones), run against real Postgres (the
+417 tests (pytest cases, counting parametrized ones), run against real Postgres (the
 triggers, locks and constraints under test only exist there):
 
 | Suite | What it proves |
 |---|---|
 | `test_domain.py` | Hypothesis: constructed balanced entries always validate; perturbing any amount always unbalances; a reversal is balanced and exactly cancels |
-| `test_properties.py` | Model-based Hypothesis test: random sequences of multi-leg entries and reversals against Postgres agree with an in-memory model after **every** step; trial balance always zero; historical balance equals current |
+| `test_properties.py` | Model-based Hypothesis test: random sequences of multi-leg entries and reversals against Postgres agree with an in-memory model after **every** step; trial balance always zero; balances as of several past and future dates equal the postings in effect by then |
 | `test_concurrency.py` | 16 threads x 40 random multi-leg entries in random leg order: no overdraft, money conserved, no deadlock escapes; 30 threads racing to spend one balance: exactly one wins |
 | `test_holds.py` | Capture, partial capture, void, expiry, refunds; reserved money refused to transfers, reversals and other holds; overdue holds never capture and never block spending; raw SQL cannot tamper with a hold; 20 racing holds, capture vs void races with **one winner**, mixed load with two sweepers and **no deadlock retries allowed**; Hypothesis: random sequences agree with a model after every step; API, events, metrics, CLI |
 | `test_auth.py` | Every `/v1` operation in the OpenAPI document declares a scope and **answers 401 without a key** (mutation-checked); missing/malformed/unknown/wrong-secret/revoked/expired keys all `401` with one body; `403` per scope; auth before body validation; idempotency keys per API key; keys only grant scopes their creator holds; only the digest is stored; `last_used_at` throttling; CLI create/list/revoke |
@@ -812,6 +812,10 @@ alone handles 50,000 lines in 171 ms.
   Postgres (see Benchmarks).
 - **Reversals, not edits.** A mistaken entry is undone by its mirror image, linked through
   a unique `reverses_entry_id`, which also blocks double reversal at the database level.
+  A reversal never takes effect before its entry (service check plus an insert trigger).
+  Otherwise, undoing an entry dated next month would show the money leaving today and
+  arriving later, and `as_of` balances in between could go below zero on an account that
+  forbids it.
 - **Holds beside the journal, not in it.** The textbook alternative posts each
   authorization to a "pending" account and reverses it later, which doubles the immutable
   history for money that never moved and leaves two balances to explain. One counter on

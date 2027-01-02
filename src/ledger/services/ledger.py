@@ -288,7 +288,12 @@ def reverse_entry(
     effective_date: dt.date | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> JournalEntry:
-    """Undo an entry by posting its mirror image. History is never rewritten."""
+    """Undo an entry by posting its mirror image. History is never rewritten.
+
+    The reversal takes effect today, or on the original's date if that is still ahead. It
+    can never predate the original: every balance as of a day in between would then show
+    the money leaving before it arrived, even below zero on a no-overdraft account.
+    """
     original = s.scalar(
         select(JournalEntry)
         .where(JournalEntry.id == entry_id)
@@ -304,6 +309,14 @@ def reverse_entry(
         raise AlreadyReversed(
             f"journal entry {entry_id} was already reversed by {existing}",
             reversal_id=str(existing),
+        )
+    if effective_date is None:
+        effective_date = max(_utc_today(), original.effective_date)
+    elif effective_date < original.effective_date:
+        raise ValidationFailed(
+            f"a reversal cannot take effect on {effective_date}, before the entry it "
+            f"reverses ({original.effective_date})",
+            original_effective_date=original.effective_date.isoformat(),
         )
     specs = [
         PostingSpec(p.account_id, p.direction, p.amount, p.currency) for p in original.postings

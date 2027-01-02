@@ -130,7 +130,19 @@ def test_one_reversal_per_entry_enforced_by_unique_index(db: Database, posted: t
         c.execute(
             text(
                 "INSERT INTO journal_entries (id, effective_date, reverses_entry_id) "
-                "VALUES (:id, current_date, :r)"
+                "VALUES (:id, (now() AT TIME ZONE 'utc')::date, :r)"
             ),
             {"id": rev, "r": entry_id},
+        )
+
+
+def test_reversal_cannot_predate_its_entry(db: Database, posted: tuple) -> None:  # type: ignore[type-arg]
+    entry_id, _cash, _alice = posted
+    with pytest.raises(IntegrityError, match="is before journal entry"), db.engine.begin() as c:
+        c.execute(
+            text(
+                "INSERT INTO journal_entries (id, effective_date, reverses_entry_id) "
+                "SELECT :id, effective_date - 1, id FROM journal_entries WHERE id = :r"
+            ),
+            {"id": uuid.uuid4(), "r": entry_id},
         )
